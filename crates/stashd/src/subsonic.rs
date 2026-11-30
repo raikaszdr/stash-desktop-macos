@@ -865,7 +865,22 @@ fn handle(
         }
         "deletePlaylist" => {
             let row = editable(state, p.need("id")?)?;
-            lib(library().delete_playlist(row.id))?;
+            // In a Stash account's space it goes from every device, through the mirror.
+            match crate::mirror::delete_playlist(state, row.id) {
+                Ok(crate::mirror::Deleted::Here) => {
+                    // Asked again in this hold of the library: a run may have mirrored it since.
+                    let mut l = library();
+                    if !lib(crate::mirror::still_only_here(state, &l, row.id))? {
+                        return Err(Fail(0, crate::mirror::CATCHING_UP.into()));
+                    }
+                    lib(l.delete_playlist(row.id))?;
+                }
+                Ok(crate::mirror::Deleted::Everywhere(_)) => {}
+                Ok(crate::mirror::Deleted::NotYet) => return Err(Fail(0, crate::mirror::CATCHING_UP.into())),
+                Err(e) => {
+                    lib(Err::<bool, _>(e))?;
+                }
+            }
             state.edited();
             Ok(Reply::Payload(Map::new()))
         }

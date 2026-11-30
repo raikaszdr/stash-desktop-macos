@@ -1,5 +1,6 @@
 //! The Stash desktop core's local API, as a library: the `stashd` program and the desktop shell both run it.
 
+mod account;
 mod artists_following;
 mod autoplay;
 mod away;
@@ -16,6 +17,7 @@ mod following;
 mod kept;
 mod lan;
 mod link;
+mod mirror;
 mod mornye;
 mod phone_transfer;
 mod pieces;

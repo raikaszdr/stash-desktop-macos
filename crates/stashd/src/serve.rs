@@ -1111,6 +1111,8 @@ pub(crate) struct State {
     pub(crate) fill: crate::fill::Fill,
     /// This computer linked with the listener's phone (see [`crate::link`]).
     pub(crate) link: Arc<crate::link::Link>,
+    /// A Stash account on this computer (see [`crate::account`]): what is being made, the code on screen.
+    pub(crate) account: crate::account::Accounts,
     /// Add-on streams the engine reads through the core, and the copies kept of them.
     pub(crate) relays: Arc<crate::relay::Relays>,
     /// Plays on their way to the listener's scrobbling services.
@@ -1156,6 +1158,8 @@ pub(crate) struct State {
     pub(crate) sign_in: Option<SignInShell>,
     /// Sessions: where the share service is, and the queue autoplay leaves alone (see [`crate::sessions`]).
     pub(crate) sessions: crate::sessions::Sessions,
+    /// Stash accounts' mirror: likes, plays and playlists kept alike with the account's other devices (see [`crate::mirror`]).
+    pub(crate) mirror: crate::mirror::Mirror,
 }
 
 /// An add-on as its link gave it when it was checked, waiting for the listener to say yes. What is taken is what they
@@ -1194,6 +1198,8 @@ impl State {
     pub(crate) fn edited(&self) {
         self.edits.fetch_add(1, Ordering::Relaxed);
         self.saving.ring();
+        // In an account's space the change goes to the other devices in a few seconds.
+        self.mirror.changed();
     }
 
     /// The folder the library is in, where the core's own notes (a phone transfer's log) go too.
@@ -1486,6 +1492,7 @@ impl Core {
                 saving: crate::saving::Saving::default(),
                 fill: crate::fill::Fill::default(),
                 link,
+                account: crate::account::Accounts::default(),
                 relays,
                 scrobbling,
                 offline,
@@ -1508,6 +1515,7 @@ impl Core {
                 away: crate::away::Away::default(),
                 tidal,
                 sessions: crate::sessions::Sessions::from_env(),
+                mirror: crate::mirror::Mirror::default(),
             },
         })
         .map(|mut core: Self| {
@@ -1591,6 +1599,51 @@ impl Core {
     /// stashfm.app: a test's, or one run on this computer (see [`crate::sessions`]).
     pub fn with_share(mut self, base: &str) -> Self {
         self.state.sessions = crate::sessions::Sessions::at(Some(base));
+        self
+    }
+
+    /// The sync service at `base` (its calls and its live socket) in place of the one `STASH_SYNC_URL` names or
+    /// sync.stashfm.app: a test's stand-in, or one run on this computer (see [`crate::link`]).
+    pub fn with_sync(self, base: &str) -> Self {
+        self.state.link.use_service(base);
+        self
+    }
+
+    /// Calls to the sync service through `transport` (a test's, that loses answers on purpose), the live socket at `base`.
+    pub fn with_sync_transport(self, transport: Arc<dyn stash_core::link::transport::Transport>, base: &str) -> Self {
+        self.state.link.use_transport(transport, base);
+        self
+    }
+
+    /// New account keys (and new passwords, at least) derived with Argon2id at `(m KiB, t, p)` in place of the default: a
+    /// test's, with the smallest the server allows.
+    pub fn with_account_kdf(self, m: u32, t: u32, p: u32) -> Self {
+        self.state.account.set_kdf_base((m, t, p));
+        self
+    }
+
+    /// The most one mirrored batch seals to, in place of 768,000 bytes: a test's, to see a push cut into batches (the phone's
+    /// `partBytes` seam).
+    pub fn with_mirror_part_bytes(self, bytes: usize) -> Self {
+        self.state.mirror.set_part_bytes(bytes);
+        self
+    }
+
+    /// A delete of a playlist this computer holds alone waits `ms` before it is done (a test's: a mirror run comes between).
+    pub fn with_mirror_delete_pause(self, ms: u64) -> Self {
+        self.state.mirror.set_delete_pause(std::time::Duration::from_millis(ms));
+        self
+    }
+
+    /// "Save as a file" of a recovery code writes to `file` without showing the save dialog: a test's, or a local run's.
+    pub fn with_recovery_file_at(self, file: std::path::PathBuf) -> Self {
+        self.state.account.set_save_to(file);
+        self
+    }
+
+    /// Stash accounts on or off, whatever this build says (`STASH_ACCOUNTS`): a test's.
+    pub fn with_accounts(self, on: bool) -> Self {
+        self.state.link.set_accounts(on);
         self
     }
 
@@ -1700,6 +1753,11 @@ impl Core {
             {
                 let (state, stop) = (&state, &stop);
                 scope.spawn(move || crate::scrobbling::run(state, stop));
+            }
+            // Stash accounts' mirror, with accounts on.
+            if state.link.accounts_on() {
+                let (state, stop) = (&state, &stop);
+                scope.spawn(move || crate::mirror::run(state, stop));
             }
             // The stations' next songs, from Last.fm and the add-ons.
             {
@@ -1895,9 +1953,11 @@ fn answer(state: &State, mut request: Request) -> bool {
     done
 }
 
-/// The body of a request as JSON (an empty body is `{}`).
+/// The body of a request as JSON (an empty body is `{}`). The text read is wiped once parsed (a password or a code may be in
+/// it); it is read into room for the whole body, so it isn't moved (and an old copy left behind) as it grows.
 pub(crate) fn body_json(request: &mut Request) -> Result<Value> {
-    let mut body = String::new();
+    let room = request.body_length().unwrap_or(0).min(BODY_CAP as usize);
+    let mut body = zeroize::Zeroizing::new(String::with_capacity(room));
     request
         .as_reader()
         .take(BODY_CAP)
@@ -1906,6 +1966,38 @@ pub(crate) fn body_json(request: &mut Request) -> Result<Value> {
         return Ok(json!({}));
     }
     serde_json::from_str(&body).context("the request's body is not JSON")
+}
+
+/// A request body that holds a secret (a password, a recovery code): its strings are wiped when it is dropped.
+pub(crate) struct SecretBody(pub(crate) Value);
+
+impl std::ops::Deref for SecretBody {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl Drop for SecretBody {
+    fn drop(&mut self) {
+        wipe_strings(&mut self.0);
+    }
+}
+
+/// [`body_json`] for a body that holds a secret.
+pub(crate) fn secret_body(request: &mut Request) -> Result<SecretBody> {
+    body_json(request).map(SecretBody)
+}
+
+/// Wipes every string in `v` (left empty), keys aside.
+pub(crate) fn wipe_strings(v: &mut Value) {
+    use zeroize::Zeroize as _;
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(xs) => xs.iter_mut().for_each(wipe_strings),
+        Value::Object(o) => o.values_mut().for_each(wipe_strings),
+        _ => {}
+    }
 }
 
 /// The player's state as the window reads it. Without a player: `available: false` and the reason.
@@ -2102,6 +2194,7 @@ fn offline_route(state: &State, request: &mut Request, path: &str) -> Result<Opt
         // holds stand: an allowance spent is still spent).
         if !on {
             state.scrobbling.ring(None);
+            state.mirror.soon();
             if was {
                 state.saving.release_away();
             }
@@ -3071,6 +3164,16 @@ fn lists_route(state: &State, request: &mut Request, path: &str) -> Result<Optio
     let body = body_json(request)?;
     let rules_in =
         |body: &Value| stash_core::smart::Rules::read(body.get("rules").unwrap_or(&Value::Null));
+    // In a Stash account's space a playlist deleted here goes from every device, through the mirror (asked before the
+    // library is held: the mirror holds it itself).
+    let mut deleted_everywhere = None;
+    if let Some((id, "delete")) = playlist_verb {
+        match crate::mirror::delete_playlist(state, id)? {
+            crate::mirror::Deleted::Here => {}
+            crate::mirror::Deleted::Everywhere(done) => deleted_everywhere = Some(done),
+            crate::mirror::Deleted::NotYet => return Ok(Some(refuse(409, crate::mirror::CATCHING_UP))),
+        }
+    }
     // What rules would pick, for the editor: how many, and the first few. Nothing changes.
     if path == "/api/playlists/preview" {
         let rules = match rules_in(&body) {
@@ -3186,7 +3289,14 @@ fn lists_route(state: &State, request: &mut Request, path: &str) -> Result<Optio
                     body.get("name").and_then(Value::as_str).unwrap_or_default(),
                     now,
                 )?,
-                "delete" => library.delete_playlist(id)?,
+                "delete" => match deleted_everywhere {
+                    Some(done) => done,
+                    // Asked again in this hold of the library: a run may have mirrored it since.
+                    None if !crate::mirror::still_only_here(state, &library, id)? => {
+                        return Ok(Some(refuse(409, crate::mirror::CATCHING_UP)));
+                    }
+                    None => library.delete_playlist(id)?,
+                },
                 // Into a folder, or (`folder` null) out of any.
                 "folder" => {
                     library.set_playlist_folder(id, body.get("folder").and_then(Value::as_i64))?
@@ -3419,6 +3529,12 @@ fn route(state: &State, request: &mut Request) -> Result<(Reply, bool)> {
     if let Some(response) = crate::link::route(state, request, &path)? {
         return Ok((response, false));
     }
+    if let Some(response) = crate::account::route(state, request, &path)? {
+        return Ok((response, false));
+    }
+    if let Some(response) = crate::mirror::route(state, request, &path)? {
+        return Ok((response, false));
+    }
     if let Some(response) = crate::fill::route(state, request, &path)? {
         return Ok((response, false));
     }
@@ -3538,6 +3654,11 @@ fn route(state: &State, request: &mut Request) -> Result<(Reply, bool)> {
             200,
             json!({ "rows": library().heard_at(number("offset", 0), limit(200))? }),
         ),
+        // Plays from the listener's other devices (an account's mirror), newest first, each with the device's name.
+        (Method::Get, "/api/history/mirrored") => {
+            let plays = library().mirrored_plays_at(number("offset", 0), limit(200))?;
+            reply_json(200, json!({ "rows": crate::mirror::named_plays(&state.link, plays) }))
+        }
         // `here=1`: only the artists and albums with a file on this computer (Stash run for local files only).
         (Method::Get, "/api/artists") if param("here").as_deref() == Some("1") => reply_json(
             200,

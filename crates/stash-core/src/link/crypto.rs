@@ -10,6 +10,7 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 pub const AAD_PREFIX: &str = "stash-sync/1";
 pub const INFO_DATA: &str = "stash-sync v1 data";
@@ -59,19 +60,25 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// HKDF-SHA256 (RFC 5869). An empty salt is 32 zero bytes, as the RFC says.
+/// HKDF-SHA256 (RFC 5869). An empty salt is 32 zero bytes, as the RFC says. Its own copies of key material (the PRK, each
+/// block) are wiped as they go; what it returns is the caller's to wipe.
 pub fn hkdf(ikm: &[u8], salt: &[u8], info: &[u8], length: usize) -> Vec<u8> {
     assert!(length <= 255 * 32, "HKDF can't give that much");
     let zeros = [0u8; 32];
-    let prk = hmac_sha256(if salt.is_empty() { &zeros } else { salt }, ikm);
-    let mut out = Vec::with_capacity(length);
-    let mut t: Vec<u8> = Vec::new();
+    let prk = Zeroizing::new(hmac_sha256(if salt.is_empty() { &zeros } else { salt }, ikm));
+    // Room for every block from the start: the output is never moved (and its old copy left behind) as it grows.
+    let mut out = Vec::with_capacity(length.div_ceil(32) * 32);
+    let mut t: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(32));
+    let mut block: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(32 + info.len() + 1));
     let mut i = 1u8;
     while out.len() < length {
-        let mut block = t.clone();
+        block.clear();
+        block.extend_from_slice(&t);
         block.extend_from_slice(info);
         block.push(i);
-        t = hmac_sha256(&prk, &block).to_vec();
+        let next = Zeroizing::new(hmac_sha256(prk.as_ref(), &block));
+        t.clear();
+        t.extend_from_slice(next.as_ref());
         out.extend_from_slice(&t);
         i += 1;
     }
@@ -233,11 +240,73 @@ pub mod place {
     pub fn remote_cmd(from: &str, to: &str) -> String {
         format!("remote-cmd:{from}:{to}")
     }
+    /// One part of the snapshot after log entry `upto_seq`.
+    pub fn snapshot(upto_seq: i64, part: usize, count: usize) -> String {
+        format!("snapshot:{upto_seq}:{part}/{count}")
+    }
+}
+
+/// Most gzip bytes one part carries: sealed and in base64url it still fits a 1 MiB request with room for the JSON around it.
+pub const PART_BYTES: usize = 768_000;
+/// Most parts of one snapshot or send.
+pub const MAX_PARTS: usize = 16;
+
+/// [`seal_parts`] of gzip bytes already made, with the nonces given: the golden tests' entry.
+pub fn seal_parts_gz_with(
+    key: &[u8],
+    space_id: &str,
+    epoch: i64,
+    place_of: impl Fn(usize, usize) -> String,
+    gz: &[u8],
+    part_bytes: usize,
+    nonce_of: impl Fn(usize) -> Vec<u8>,
+) -> Result<Vec<Envelope>> {
+    let count = gz.len().div_ceil(part_bytes.max(1)).max(1);
+    if count > MAX_PARTS {
+        return Err(CryptoError("too big"));
+    }
+    (0..count)
+        .map(|i| {
+            let slice = &gz[(i * part_bytes).min(gz.len())..((i + 1) * part_bytes).min(gz.len())];
+            seal_gz_with(key, space_id, epoch, &place_of(i, count), slice, &nonce_of(i))
+        })
+        .collect()
+}
+
+/// A document too big for one envelope (a snapshot): gzip(UTF-8 JSON) cut into slices of at most `part_bytes`, each sealed at
+/// `place_of(part, count)` (so the server can't reorder, drop or mix parts), with fresh nonces.
+pub fn seal_parts(
+    key: &[u8],
+    space_id: &str,
+    epoch: i64,
+    place_of: impl Fn(usize, usize) -> String,
+    doc: &Value,
+    part_bytes: usize,
+) -> Result<Vec<Envelope>> {
+    let json = serde_json::to_vec(doc).map_err(|_| CryptoError("not JSON"))?;
+    seal_parts_gz_with(key, space_id, epoch, place_of, &gzip(&json), part_bytes, |_| random_bytes(NONCE_BYTES))
+}
+
+/// Opens the parts of [`seal_parts`] (in order, one epoch) and parses the document.
+pub fn open_parts(key: &[u8], space_id: &str, place_of: impl Fn(usize, usize) -> String, envs: &[Envelope]) -> Result<Value> {
+    let count = envs.len();
+    if !(1..=MAX_PARTS).contains(&count) || envs.iter().any(|e| e.e != envs[0].e || e.e < 0) {
+        return Err(CryptoError("bad envelope"));
+    }
+    let mut gz = Vec::new();
+    for (i, env) in envs.iter().enumerate() {
+        let n = unb64(&env.n).map_err(|_| CryptoError("bad envelope"))?;
+        let c = unb64(&env.c).map_err(|_| CryptoError("bad envelope"))?;
+        gz.extend_from_slice(&aes_open(key, &n, &aad(space_id, env.e, &place_of(i, count)), &c)?);
+    }
+    let plain = gunzip(&gz, MAX_PLAINTEXT)?;
+    let text = std::str::from_utf8(&plain).map_err(|_| CryptoError("bad plaintext"))?;
+    serde_json::from_str(text).map_err(|_| CryptoError("bad plaintext"))
 }
 
 /// A space's data key: HKDF(K, salt = UTF-8 spaceId, info = "stash-sync v1 data").
-pub fn data_key(space_key: &[u8], space_id: &str) -> Vec<u8> {
-    hkdf(space_key, space_id.as_bytes(), INFO_DATA.as_bytes(), KEY_BYTES)
+pub fn data_key(space_key: &[u8], space_id: &str) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(hkdf(space_key, space_id.as_bytes(), INFO_DATA.as_bytes(), KEY_BYTES))
 }
 
 /// Seals gzip bytes already made, with the nonce given: the golden tests' entry. App code calls [seal].

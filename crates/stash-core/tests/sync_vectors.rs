@@ -6,11 +6,37 @@ use stash_core::link::crypto::{
     Envelope, MAX_PLAINTEXT, aad, aes_open, b64u, data_key, gunzip, hkdf, open, seal_gz_with, token_hash, unb64,
 };
 use stash_core::link::keys::{
-    KeyPair, open_key_envelope, pair_code, pair_info, pair_key, pair_label_key, qr_link, read_label, read_pair_answer,
+    KeyPair, key_info, open_key_envelope, pair_code, pair_info, pair_key, pair_label_key, proof_input, qr_link, read_label,
+    read_pair_answer, rotate_key, rotation_proof, seal_key_envelope, seal_key_envelope_with, stash_key_doc,
 };
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("fixtures/sync-crypto-vectors.json")).unwrap()
+}
+
+/// The sync-v1 vector files (stash-player `docs/sync-v1.md` "Test vectors"), byte-identical copies of the canonical ones:
+/// the web player's (`src/lib/sync/fixtures/`), the sync service's (`account-vectors.json`, MP3APK
+/// `infra/sync-worker/test/fixtures/`) and the phone's (`account-envelope-vectors.json`, MP3APK
+/// `core/data/src/test/resources/sync/`). A vector changes only in every repo at once, with every pin.
+const PINNED: [(&str, &[u8], &str); 7] = [
+    ("crypto", include_bytes!("fixtures/sync-crypto-vectors.json"), "b1a8f7a5a77ebc1212b8628c0906ef650c778634e809c5ee9439ccff116beb88"),
+    ("identity", include_bytes!("fixtures/sync-identity-vectors.json"), "d1e17c733a5725233f9bf657be3205ecccfca0428dcb722d611ca7a10a7315c0"),
+    ("clock", include_bytes!("fixtures/sync-clock-vectors.json"), "d381a9073f5b65d051f9c04ddf7dc84cde326f3679f04aa4924a602274e76472"),
+    ("merge", include_bytes!("fixtures/sync-merge-vectors.json"), "569dccd0eb15fcca844eb308a6be1ad66e495c7241c094326bcfb220d8dbdc93"),
+    ("mirror", include_bytes!("fixtures/sync-mirror-vectors.json"), "c07eb95fc9f1efaf27d592ca0c561800c4e89aa62f2577a10fcdeffa6bf79dfb"),
+    ("account", include_bytes!("fixtures/sync-account-vectors.json"), "51406d66b3abec2c45421aa76f54c8833f9d02cd10a3059aae1b84be1e4054b3"),
+    (
+        "account-envelope",
+        include_bytes!("fixtures/sync-account-envelope-vectors.json"),
+        "8180259bcf81eeb46939c27f040e6c99f4e75514a767dd56750c72482863cac4",
+    ),
+];
+
+#[test]
+fn every_vector_file_is_the_pinned_one() {
+    for (name, bytes, sha) in PINNED {
+        assert_eq!(hex(&stash_core::link::crypto::sha256(bytes)), sha, "{name}-vectors.json is not the pinned copy");
+    }
 }
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_else(|| panic!("{k}"))
@@ -93,6 +119,45 @@ fn a_document_in_parts_opens_from_its_slices_in_order() {
     assert_eq!(doc, serde_json::from_str::<Value>(s(p, "json")).unwrap());
 }
 
+/// The mirror's snapshot writer: the same slices, places and envelopes from the fixture's gzip and nonces, and its reader.
+#[test]
+fn a_document_in_parts_is_written_as_the_vectors_have_it() {
+    let v = vectors();
+    let p = &v["parts"];
+    let key = bytes(&v["space"], "dataKey");
+    let parts = p["parts"].as_array().unwrap();
+    let places: Vec<String> = parts.iter().map(|x| s(x, "place").to_string()).collect();
+    let nonces: Vec<Vec<u8>> = parts.iter().map(|x| bytes(x, "nonce")).collect();
+    let (upto, count) = {
+        let first = places[0].strip_prefix("snapshot:").unwrap();
+        let (upto, rest) = first.split_once(':').unwrap();
+        (upto.parse::<i64>().unwrap(), rest.split_once('/').unwrap().1.parse::<usize>().unwrap())
+    };
+    assert_eq!(count, parts.len());
+    let place_of = |i: usize, n: usize| stash_core::link::crypto::place::snapshot(upto, i, n);
+    let envs = stash_core::link::crypto::seal_parts_gz_with(
+        &key,
+        s(p, "spaceId"),
+        p["epoch"].as_i64().unwrap(),
+        place_of,
+        &unb64(s(p, "gz")).unwrap(),
+        p["partBytes"].as_u64().unwrap() as usize,
+        |i| nonces[i].clone(),
+    )
+    .unwrap();
+    for (i, e) in envs.iter().enumerate() {
+        assert_eq!(place_of(i, count), places[i]);
+        assert_eq!(e, &env(&parts[i]["env"]));
+    }
+    let doc = stash_core::link::crypto::open_parts(&key, s(p, "spaceId"), place_of, &envs).unwrap();
+    assert_eq!(doc, serde_json::from_str::<Value>(s(p, "json")).unwrap());
+    // Out of order, or one left out: refused.
+    let mut swapped = envs.clone();
+    swapped.swap(0, 1);
+    assert!(stash_core::link::crypto::open_parts(&key, s(p, "spaceId"), place_of, &swapped).is_err());
+    assert!(stash_core::link::crypto::open_parts(&key, s(p, "spaceId"), place_of, &envs[1..]).is_err());
+}
+
 /// This computer in the browser's place: its QR, its label, Kpair from the phone's answer, the code, the answer and the reply.
 #[test]
 fn pairing_from_the_code_s_side() {
@@ -152,4 +217,41 @@ fn a_key_envelope_after_a_rotation_opens_with_this_device_s_key_and_proves_itsel
     // Under another previous key the proof fails; for another epoch it isn't tried.
     assert!(open_key_envelope(&e, s(r, "spaceId"), s(r, "deviceId"), &device, &[9u8; 32], r["prevEpoch"].as_i64().unwrap()).is_err());
     assert!(open_key_envelope(&e, s(r, "spaceId"), s(r, "deviceId"), &device, &bytes(r, "prevKey"), 7).is_err());
+}
+
+/// The writer's side of the same rotation: this computer seals the fixture's new key to the fixture's device with the fixture's
+/// ephemeral key and nonce, and gets the fixture's envelope (what the phone and the web open).
+#[test]
+fn this_computer_writes_a_rotation_s_key_envelope_byte_for_byte() {
+    let v = vectors();
+    let r = &v["rotation"];
+    let (space, device_id) = (s(r, "spaceId"), s(r, "deviceId"));
+    let epoch = r["epoch"].as_i64().unwrap();
+    let (k, prev) = (bytes(r, "newKey"), bytes(r, "prevKey"));
+    let members: Vec<String> = r["members"].as_array().unwrap().iter().map(|m| m.as_str().unwrap().to_string()).collect();
+    let device = KeyPair::from_secret(&bytes(&r["device"], "d")).unwrap();
+    let eph = KeyPair::from_secret(&bytes(&r["ephemeral"], "d")).unwrap();
+    assert_eq!(b64u(&eph.public), s(&r["ephemeral"], "pub"));
+    assert_eq!(b64u(&eph.ecdh(&device.public).unwrap()), s(r, "shared"));
+    assert_eq!(key_info(space, epoch, device_id, &eph.public, &device.public), s(r, "info"));
+    assert_eq!(b64u(&hkdf(&bytes(r, "shared"), space.as_bytes(), s(r, "info").as_bytes(), 32)), s(r, "key"));
+    assert_eq!(b64u(&rotate_key(&prev, space, r["prevEpoch"].as_i64().unwrap())), s(r, "proofKey"));
+    assert_eq!(proof_input(space, epoch, device_id, &k, &members).as_str(), s(r, "proofInput"));
+    let proof = rotation_proof(&prev, space, epoch, device_id, &k, &members);
+    assert_eq!(b64u(&proof), s(r, "proof"));
+    // The document it writes is the fixture's, and so are the gzip bytes' contents.
+    let doc = stash_key_doc(epoch, &k, &members, &proof);
+    assert_eq!(doc, serde_json::from_str::<Value>(s(r, "json")).unwrap());
+    assert_eq!(serde_json::from_slice::<Value>(&gunzip(&bytes(r, "gz"), MAX_PLAINTEXT).unwrap()).unwrap(), doc);
+    assert_eq!(aad(space, epoch, s(r, "place")), s(r, "aad"));
+    let sealed = seal_key_envelope_with(&k, space, epoch, device_id, &device.public, &members, &prev, &eph, &bytes(r, "nonce"), Some(&bytes(r, "gz")))
+        .unwrap();
+    assert_eq!(sealed, env(&r["env"]));
+    // Sealed for real (its own ephemeral key, nonce and gzip), it opens on the device with the proof checked.
+    let fresh = seal_key_envelope(&k, space, epoch, device_id, &device.public, &members, &prev).unwrap();
+    let (got, e, m) = open_key_envelope(&fresh, space, device_id, &device, &prev, epoch - 1).unwrap();
+    assert_eq!((got.to_vec(), e, m), (k.to_vec(), epoch, members.clone()));
+    // Never to a device outside the members, never for epoch 1.
+    assert!(seal_key_envelope(&k, space, epoch, "d_NotAMember0001", &device.public, &members, &prev).is_err());
+    assert!(seal_key_envelope(&k, space, 1, device_id, &device.public, &members, &prev).is_err());
 }

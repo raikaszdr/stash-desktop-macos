@@ -161,8 +161,24 @@ export type LinkStep =
 	| { step: 'linking'; phoneName: string }
 	| { step: 'done'; phoneName: string }
 	| { step: 'error'; message: string };
-export type LinkDevice = { id: string; type: 'phone' | 'web' | 'desktop'; name: string; me: boolean; status: 'ok' | 'unverified' | 'keyChanged'; lastSeenAt: number };
-export type LinkView = { linked: boolean; name: string; hasPhone: boolean; devices: LinkDevice[]; pair: LinkStep; problem: string | null; busy: boolean };
+export type LinkDevice = { id: string; type: 'phone' | 'web' | 'desktop'; name: string; me: boolean; status: 'ok' | 'unverified' | 'keyChanged'; lastSeenAt: number; addedAt: number };
+/**
+ * `inAccount`: the space is a Stash account's (as last read). `notice`, once: "You were signed out of your Stash on this computer."
+ * (`signedOut`), or this computer's own sign-out (`signOut`) or deletion of the account (`deleted`) that finished after its answer
+ * was lost.
+ */
+export type LinkView = {
+	linked: boolean;
+	name: string;
+	hasPhone: boolean;
+	devices: LinkDevice[];
+	pair: LinkStep;
+	problem: string | null;
+	busy: boolean;
+	inAccount?: boolean;
+	notice?: string | null;
+	noticeKind?: 'signedOut' | 'signOut' | 'deleted' | 'deleteUnsure' | null;
+};
 export const linkNow = () => get<LinkView>('/api/link');
 export const linkPair = () => post<LinkView>('/api/link/pair', {});
 export const linkStop = () => post<LinkView>('/api/link/pair/stop', {});
@@ -242,6 +258,21 @@ export const historyAt = (offset: number, limit: number, signal?: AbortSignal) =
 /** A play of a song the library does not have: the source that played it, its name for the song, the song as shown. */
 export type HeardRow = { source: string; track: string; title: string; artist: string; album: string | null; duration_ms: number | null; art: string | null; played_at_ms: number };
 export const heardAt = (offset: number, limit: number) => rows<HeardRow>(`/api/history/heard?offset=${offset}&limit=${limit}`);
+/** A play on another device of the listener's Stash (the mirror): the device's name, and the library's row for the song when it has one. */
+export type MirroredRow = {
+	device: string;
+	deviceName: string;
+	playedAtMs: number;
+	title: string;
+	artist: string;
+	album: string | null;
+	durationMs: number | null;
+	art: string | null;
+	source: string | null;
+	ref: string | null;
+	row?: TrackRow;
+};
+export const mirroredAt = (offset: number, limit: number) => rows<MirroredRow>(`/api/history/mirrored?offset=${offset}&limit=${limit}`);
 export const playlists = () => rows<PlaylistRow>('/api/playlists');
 export const playlistTracksAt = (id: number, offset: number, limit: number, signal?: AbortSignal) =>
 	rows<TrackRow>(`/api/playlists/${id}/tracks?offset=${offset}&limit=${limit}`, signal);
