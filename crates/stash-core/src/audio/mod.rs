@@ -75,7 +75,8 @@ fn windows_default_output() -> Option<String> {
     }
 }
 
-/// The libmpv to load: the one [`LIBRARY_ENV`] names, else one beside the running program.
+/// The libmpv to load: the one [`LIBRARY_ENV`] names, else one beside the running program, else (macOS) a
+/// system/Homebrew `libmpv.2.dylib`. See [`find_library_in`] + [`brew_dirs`].
 pub fn find_library() -> Option<PathBuf> {
     let env = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
     let exe_dir = std::env::current_exe()

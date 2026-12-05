@@ -11,7 +11,7 @@ command -v npm   >/dev/null || { echo "Node not found. Install: brew install nod
 command -v npx   >/dev/null || { echo "npx not found (comes with Node)."; exit 1; }
 
 # libmpv (client API 2.x) is loaded at run time as libmpv.2.dylib.
-# Discovery order: $STASH_MPV_LIBRARY -> beside the program -> Homebrew (/opt/homebrew/lib, /usr/local/lib, .../opt/mpv/lib).
+# Discovery order: $STASH_MPV_LIBRARY -> beside the program -> Homebrew (/opt/homebrew/lib, /opt/homebrew/opt/mpv/lib, /usr/local/lib, /usr/local/opt/mpv/lib).
 if [ -z "${STASH_MPV_LIBRARY:-}" ]; then
   if command -v brew >/dev/null && [ -f "$(brew --prefix mpv 2>/dev/null)/lib/libmpv.2.dylib" ]; then
     echo "Using Homebrew libmpv.2.dylib (also auto-detected at launch)."
@@ -20,7 +20,7 @@ if [ -z "${STASH_MPV_LIBRARY:-}" ]; then
   fi
 fi
 
-# Stash Account + sync, matching the Windows release build. (accounts_on() also honors runtime STASH_ACCOUNTS=1.)
+# Stash Account + sync, matching the Windows release build. (account::built_on() also honors runtime STASH_ACCOUNTS=1.)
 export STASH_ACCOUNTS="${STASH_ACCOUNTS:-1}"
 
 echo "== Build UI (SvelteKit -> apps/desktop/ui/dist) =="
