@@ -78,7 +78,9 @@ fn windows_default_output() -> Option<String> {
 /// The libmpv to load: the one [`LIBRARY_ENV`] names, else one beside the running program.
 pub fn find_library() -> Option<PathBuf> {
     let env = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
-    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
     find_library_in(env, exe_dir, library_name(), &brew_dirs())
 }
 
@@ -86,7 +88,12 @@ pub fn find_library() -> Option<PathBuf> {
 /// 1. `STASH_MPV_LIBRARY` ([`LIBRARY_ENV`]): if set, it must name an existing file, else nothing is used;
 /// 2. `name` beside the running program (`exe_dir`);
 /// 3. `name` in `extra_dirs` (on macOS, system/Homebrew locations); see [`brew_dirs`].
-fn find_library_in(env: Option<PathBuf>, exe_dir: Option<PathBuf>, name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+fn find_library_in(
+    env: Option<PathBuf>,
+    exe_dir: Option<PathBuf>,
+    name: &str,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     if let Some(path) = env {
         return path.is_file().then_some(path);
     }
@@ -96,7 +103,10 @@ fn find_library_in(env: Option<PathBuf>, exe_dir: Option<PathBuf>, name: &str, e
             return Some(beside);
         }
     }
-    extra_dirs.iter().map(|dir| dir.join(name)).find(|path| path.is_file())
+    extra_dirs
+        .iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
 }
 
 /// The libmpv file name for this platform.
