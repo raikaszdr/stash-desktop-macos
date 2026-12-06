@@ -4,7 +4,7 @@
     "category": "Music",
     "macOS": {
       "minimumSystemVersion": "11.0",
-      "hardenedRuntime": true,
+      "hardenedRuntime": false,
       "signingIdentity": "-",
       "entitlements": "Entitlements.plist"
     }

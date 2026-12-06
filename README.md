@@ -85,7 +85,7 @@ To build the Windows installer: run `scripts/fetch-mpv.ps1` (the installer carri
 
 ## macOS (Apple Silicon)
 
-A faithful port of the same app to macOS `aarch64-apple-darwin` (Apple Silicon, e.g. M1; macOS 11.0+). Nothing in the app changes; only Tauri packaging is macOS-specific (`apps/desktop/src-tauri/tauri.macos.conf.json`, `icon.icns`, ad-hoc signing + `Entitlements.plist` with `com.apple.security.cs.disable-library-validation`, `STASH_MPV_LIBRARY`/Homebrew libmpv). Windows is unaffected (`tauri.windows.conf.json`).
+A faithful port of the same app to macOS `aarch64-apple-darwin` (Apple Silicon, e.g. M1; macOS 11.0+). Nothing in the app changes; only Tauri packaging is macOS-specific (`apps/desktop/src-tauri/tauri.macos.conf.json`, `icon.icns`, ad-hoc signing + `Entitlements.plist`, `STASH_MPV_LIBRARY`/Homebrew libmpv). Windows is unaffected (`tauri.windows.conf.json`).
 
 Prerequisites (on this Mac, with Xcode Command Line Tools installed):
 
@@ -108,7 +108,7 @@ Outputs: `target/release/bundle/macos/Stash.app` and `target/release/bundle/dmg/
 
 **Library, Stash Account, sync.** Unchanged. Your library file (`STASH_DB`, else `~/Library/Application Support/Stash/library.db`; the Windows `%LOCALAPPDATA%\Stash\library.db` equivalent), Stash Account (`STASH_ACCOUNTS=1` at build or run time), sync, secrets (owner-only file, not DPAPI off Windows), library export/import, `stashd import`, and `stashd serve` behave as on Windows. One macOS difference: **USB-MTP phone transfer (`stash-core/src/phone.rs`, Windows Portable Devices) is Windows-only**; use **Stash Account sync**, **library export/import**, or `stashd import` to bring your phone library over. 
 
-**Gatekeeper.** A locally built, ad-hoc-signed app runs on this Mac with no extra step. The `.dmg` is not notarized; on another Mac, right-click → **Open**, or `xattr -dr com.apple.quarantine Stash.app`. For distribution, sign with a Developer ID and notarize (`APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`, or `APPLE_API_KEY*`).
+**Gatekeeper.** A locally built, ad-hoc-signed app runs on this Mac with no extra step. NOTE: `macOS.hardenedRuntime` is **false** because Homebrew `libmpv` uses **LuaJIT** built-ins; hardened runtime + code signing causes `CODESIGNING / Invalid Page` kills (`*/stats`/`load_builtin`). Ad-hoc + no hardened runtime needs no Gatekeeper step locally. The `.dmg` is not notarized; on another Mac, right-click → **Open**, or `xattr -dr com.apple.quarantine Stash.app`. For distribution to other Macs, `xattr`/right-click→Open suffices; notarization additionally requires a Developer ID + `hardenedRuntime=true`, which conflicts with Homebrew libmpv/LuaJIT unless unsigned-executable-memory is also allowed and libmpv is bundled — not verified here.
 
 ## License
 
