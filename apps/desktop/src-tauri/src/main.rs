@@ -176,9 +176,8 @@ fn main() -> Result<()> {
                 .min_inner_size(640.0, 400.0)
                 // Native macOS fullscreen (and elsewhere): hide the menu bar + Dock; fill the display. See View::Maximize for toggle.
                 .fullscreen(true)
-                // No system frame: the page draws its own top bar (TitleBar.svelte), with the window's three buttons. The
-                // edges still resize it, and Windows still gives it its shadow.
-                .decorations(false)
+                // Native window frame + controls (macOS traffic lights on the left); no custom duplicate title bar.
+                .decorations(true)
                 .shadow(true)
                 .initialization_script(&script)
                 .build()?;

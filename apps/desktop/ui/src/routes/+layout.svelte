@@ -15,7 +15,6 @@
 	import Panel from '../lib/ui/Panel.svelte';
 	import PlayerBar from '../lib/ui/PlayerBar.svelte';
 	import Sidebar from '../lib/ui/Sidebar.svelte';
-	import TitleBar from '../lib/ui/TitleBar.svelte';
 	import CommandPalette from '../lib/ui/CommandPalette.svelte';
 	import KeysSheet from '../lib/ui/KeysSheet.svelte';
 	import { sectionForKey } from '../lib/desktop/library-sections';
@@ -266,7 +265,7 @@
 {:else}
 <div class="wp stage wp-frame" class:framed style="{paletteStyle(palette, ui.light)};--wm-ink:{wmInk}" data-size={size}>
 	<a class="skip" href="#main">Skip to content</a>
-	{#if framed}<TitleBar />{/if}
+	
 	<div class="wp-g" class:np class:pn-none={panelCollapsed && !np} class:has-bar={hasBar} class:rail={ui.sideFolded}>
 		{#if !np}<Sidebar />{/if}
 		{#if !np}<Header bind:this={header} />{/if}
