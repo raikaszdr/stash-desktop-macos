@@ -39,6 +39,11 @@ if [ -n "$MPV_LIB" ] && command -v dylibbundler >/dev/null; then
   cp -L "$MPV_LIB" "$APP/Contents/MacOS/libmpv.2.dylib"
   dylibbundler -b -x "$APP/Contents/MacOS/libmpv.2.dylib" -d "$APP/Contents/Frameworks" -p "@loader_path/../Frameworks" -cd -of -ns || true
   install_name_tool -id @loader_path/libmpv.2.dylib "$APP/Contents/MacOS/libmpv.2.dylib" || true
+  # dylibbundler can add @loader_path/../Frameworks twice; dyld rejects duplicate LC_RPATH. Remove extra copies (loop until one remains).
+  while [ "$(otool -l "$APP/Contents/MacOS/libmpv.2.dylib" | grep -c '@loader_path/../Frameworks')" -gt 1 ]; do
+    install_name_tool -delete_rpath "@loader_path/../Frameworks/" "$APP/Contents/MacOS/libmpv.2.dylib" 2>/dev/null \
+      || install_name_tool -delete_rpath "@loader_path/../Frameworks" "$APP/Contents/MacOS/libmpv.2.dylib" 2>/dev/null || break
+  done
   codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
   echo "Bundled libmpv.2.dylib + deps; ad-hoc signed."
 fi
