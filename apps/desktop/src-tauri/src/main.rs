@@ -180,6 +180,7 @@ fn main() -> Result<()> {
                 .shadow(true)
                 .initialization_script(&script)
                 .build()?;
+            if let Some(w) = app.get_webview_window(windows::MAIN) { w.open_devtools(); }
             app.manage(windows::PageScript(script));
             if !measuring {
                 media_controls::start(app.handle().clone(), &window, port);
