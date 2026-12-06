@@ -66,7 +66,6 @@
 	});
 	/** The mini player's window: the page alone, none of the full window around it. */
 	const mini = $derived(page.url.pathname === '/mini');
-	/** In the desktop shell: the window has no system frame, so it draws its own top bar ([TitleBar]). */
 	const framed = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && !measuring;
 	const size = $derived(ui.size);
 	const hasBar = $derived(!!S.v.current);
