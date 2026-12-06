@@ -27,6 +27,9 @@ export STASH_ACCOUNTS="${STASH_ACCOUNTS:-1}"
 echo "== Build UI (SvelteKit -> apps/desktop/ui/dist) =="
 ( cd "$ROOT/apps/desktop/ui" && npm install && npm run build )
 
+# No PII in artifacts: strip build-machine paths from the binary.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$ROOT=. --remap-path-prefix=${HOME}=/home/user --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+
 echo "== Tauri macOS bundle: .app + .dmg (ad-hoc signed) =="
 ( cd "$ROOT/apps/desktop/src-tauri" && npx @tauri-apps/cli@2 build )
 
