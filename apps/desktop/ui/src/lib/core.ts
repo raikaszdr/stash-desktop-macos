@@ -1036,6 +1036,9 @@ export const setWindowSettings = (tray: boolean) => post<{ tray: boolean }>('/ap
 /** Whether lyrics are looked up on LRCLIB when no add-on has them. */
 export const lyricsSettings = () => get<{ lrclib: boolean }>('/api/settings/lyrics');
 export const setLyricsSettings = (lrclib: boolean) => post<{ lrclib: boolean }>('/api/settings/lyrics', { lrclib });
+/** Whether Home shows Community (its live sessions, playlists and songs); on unless switched off. */
+export const communitySettings = () => get<{ on: boolean }>('/api/settings/community');
+export const setCommunitySettings = (on: boolean) => post<{ on: boolean }>('/api/settings/community', { on });
 
 // ---- Songs kept as they were played from an add-on
 
@@ -1078,8 +1081,10 @@ export async function setSessionListening(on: boolean): Promise<void> {
 }
 /** Adds songs to the queue: at its end, or (`next`) right after the one playing. */
 export const enqueue = (items: PlayEntry[], next: boolean) => told('/api/player/enqueue', { items, next });
-/** Songs told by what they are (a session's requests), found as the phone's are; at most 100 at once. */
-export const enqueueSongs = (songs: DescribedSong[], next: boolean) => told('/api/player/enqueue', { songs, next });
+/** Songs told by what they are (a session's requests), found as the phone's are; at most 100 at once. Also answers `qids`: the queue ids of
+ * the songs added (`q<qid>` in the window), in order. */
+export const enqueueSongs = (songs: DescribedSong[], next: boolean) =>
+	post<Partial<CorePlayer> & { qids?: number[] }>('/api/player/enqueue', { songs, next }).then((a) => ({ ...whole(a), qids: a.qids ?? [] }));
 export const removeFromQueue = (index: number) => told('/api/player/remove', { index });
 export const moveInQueue = (from: number, to: number) => told('/api/player/move', { from, to });
 
@@ -1207,14 +1212,15 @@ export type DescribedSong = { title: string; artist: string; album?: string; isr
 
 /**
  * Plays songs described by someone else (a session's): the library's own copy when it has the song, else found through the
- * add-ons. Not grown by autoplay. Answers the queue ids of the songs queued (`q<qid>` in the window), in order.
+ * add-ons. Not grown by autoplay, unless `autoplay` is true (a Community post's own queue is the listener's). Answers the queue ids of the songs queued (`q<qid>` in the window), in order.
  */
-export const playSongs = (songs: DescribedSong[], o: { at?: number; positionMs?: number; play?: boolean; from?: string } = {}) =>
+export const playSongs = (songs: DescribedSong[], o: { at?: number; positionMs?: number; play?: boolean; from?: string; autoplay?: boolean } = {}) =>
 	post<{ queued: number; qids?: number[]; start_qid?: number | null }>('/api/player/songs', {
 		songs,
 		at: o.at ?? 0,
 		position_ms: Math.max(0, Math.round(o.positionMs ?? 0)),
 		play: o.play !== false,
+		...(o.autoplay ? { autoplay: true } : {}),
 		...(o.from ? { from: o.from } : {})
 	});
 
