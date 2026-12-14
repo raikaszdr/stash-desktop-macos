@@ -102,7 +102,7 @@ cd apps/desktop/ui && npm install && npm run build
 cd ../src-tauri && STASH_ACCOUNTS=1 npx @tauri-apps/cli@2 build
 ```
 
-Outputs: `target/release/bundle/macos/Stash.app` and `target/release/bundle/dmg/Stash_<version>_aarch64.dmg`. Run a core-only build with `cargo build --release` / `cargo test` (no window).
+Outputs: `target/release/bundle/macos/Stash.app` and `target/release/bundle/dmg/Stash_<version>_aarch64.dmg`. The page inspector is left out of a release build; to have it, add `--features devtools` to the `tauri build` line and start the app with `STASH_DEVTOOLS=1` (a debug build always has it). Run a core-only build with `cargo build --release` / `cargo test` (no window).
 
 **Audio (libmpv).** libmpv is loaded at run time, not linked. `scripts/build-macos.sh` produces a **self-contained `.app`**: it bundles `libmpv.2.dylib` + its transitive dylibs into `Contents/MacOS`/`Contents/Frameworks`, rewrites install names to `@loader_path`, and ad-hoc re-signs — **no `brew install mpv` needed at run time.** (`dylibbundler` is a build dependency; `brew install mpv` is the build-time libmpv source.) Found in order: `STASH_MPV_LIBRARY`, beside the program (bundled `libmpv.2.dylib`), then Homebrew (`/opt/homebrew/lib`, `/opt/homebrew/opt/mpv/lib`, `/usr/local/lib`, `/usr/local/opt/mpv/lib`). A bare `npx @tauri-apps/cli@2 build` does **not** bundle libmpv; use the script. (Windows bundles `libmpv-2.dll`.) `hardenedRuntime` is false because bundled libmpv uses LuaJIT; distribution still wants Developer-ID + notarization (+ `com.apple.security.cs.allow-unsigned-executable-memory`).
 

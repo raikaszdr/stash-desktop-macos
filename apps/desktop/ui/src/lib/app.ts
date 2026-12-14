@@ -35,7 +35,8 @@ import {
 } from './api';
 import { albumHref, artistHref, descriptorKey, fold, LIB_REF, LIBRARY_SOURCE, sameSong, toLibraryItem } from './identity';
 import type { Descriptor } from './sources/contract';
-import { emptySearch, mergeTop, type SearchAlbum, type SearchArtist, type SearchPlaylist, type SearchResult, type SearchSection, type TopPick } from './sources/search';
+import { emptySearch, inTime, type SearchAlbum, type SearchArtist, type SearchPlaylist, type SearchResult, type SearchSection } from './sources/search';
+import { byName, byWords, channelArtist, mergeAlbums, mergeSongs, mergeTubeAlbums, nameMatch, pickTop, rankAlbums, rankArtists, rankSongs, uploadRow, type RankedArtist } from './sources/rank';
 
 const ro = <T>(s: Readable<T>): Readable<T> => ({ subscribe: s.subscribe });
 
@@ -199,10 +200,13 @@ function itemOfQueued(q: Queued): LibraryItem {
 		// saved in the background).
 		if (known) {
 			const away = q.here === false;
-			if ((known.item.here === false) === away) return known.item;
+			// A cover found since this window read the song (a link's songs get theirs in the background).
+			const art = known.item.artwork?.length ? undefined : core.artUrl(q.art);
+			if ((known.item.here === false) === away && !art) return known.item;
 			const item = { ...known.item };
 			if (away) item.here = false;
 			else delete item.here;
+			if (art) item.artwork = [{ url: art }];
 			return item;
 		}
 	}
@@ -494,6 +498,9 @@ function command(call: () => Promise<core.CorePlayer>, own = false): Promise<voi
 	return own ? run : chain;
 }
 
+/** The most songs one call to the core takes (`MAX_SONGS`). */
+const PLAY_CHUNK = 100;
+
 const entriesOf = (items: LibraryItem[]) => items.map(entryOf).filter((e): e is core.PlayEntry => e !== null);
 /** A place in a list of `n`, picked at random (0 for an empty list). */
 const anyPlace = (n: number) => (n > 0 ? Math.floor(Math.random() * n) : 0);
@@ -509,6 +516,35 @@ const player: PlayerAPI = {
 		const entries = entriesOf(items);
 		if (!entries.length) return Promise.resolve();
 		return command(() => core.playEntries(entries, Math.min(start, entries.length - 1), opts?.from));
+	},
+	async playDescribed(items, start, opts) {
+		if (refusedWhileListening('pick') || !items.length) return [];
+		// Past the first 100 the list is played from its start place (the songs before it follow at the end): one call plays at most 100.
+		const from = Math.max(0, Math.min(start, items.length - 1));
+		const songs = (from >= PLAY_CHUNK ? [...items.slice(from), ...items.slice(0, from)] : items).map(describedOf);
+		const at = from >= PLAY_CHUNK ? 0 : from;
+		const qids: string[] = [];
+		// In the commands' order, as followLoad: what was asked before goes first, and a later command is not answered by this one's state.
+		barrier = sent;
+		const run = chain.then(async () => {
+			barrier = sent;
+			const a = await core.playSongs(songs.slice(0, PLAY_CHUNK), { at, play: true, autoplay: true, from: opts?.from });
+			qids.push(...(a.qids ?? []).map((q) => `q${q}`));
+			for (let i = PLAY_CHUNK; i < songs.length; i += PLAY_CHUNK) {
+				await hear(async () => {
+					const a = await core.enqueueSongs(songs.slice(i, i + PLAY_CHUNK), false);
+					qids.push(...a.qids.map((q) => `q${q}`));
+					return a;
+				});
+			}
+		});
+		chain = run.then(pollSoon, () => {});
+		try {
+			await run;
+		} catch (e) {
+			if (e instanceof Refused) report(e);
+		}
+		return qids;
 	},
 	playAll(items, opts) {
 		return player.playItems(items, state.shuffle ? anyPlace(items.length) : 0, opts);
@@ -812,6 +848,8 @@ function syncPlaylists(rows: core.PlaylistRow[], force: number[] = []): Promise<
 					if (r.rules) p.rules = r.rules;
 					if (r.download) p.download = true;
 					if (r.folder) p.folder = r.folder;
+					if (r.external_id) p.external = r.external_id;
+					if (r.cover) p.cover = core.playlistCoverUrl(r.id, r.cover);
 					return p;
 				})
 			);
@@ -980,6 +1018,12 @@ const library: LibraryAPI = {
 			if (!made) throw new Refused('The playlist was not made', 500);
 			return made;
 		}),
+	addLink: (text, download) =>
+		change(async () => {
+			const c = await core.addLink(text, download);
+			await took(c, c.playlist !== null ? [c.playlist] : []);
+			return { playlist: c.playlist !== null ? String(c.playlist) : null, name: c.name, songs: c.songs, queued: c.queued };
+		}),
 	followed: ro(followed),
 	releases: ro(releases),
 	followArtist: (sourceId, id, name, art) =>
@@ -1002,6 +1046,7 @@ const library: LibraryAPI = {
 		}),
 	setPlaylistRules: (id, rules) => change(async () => took(await core.setPlaylistRules(pid(id), rules), [pid(id)])),
 	renamePlaylist: (id, name) => quiet(change(async () => took(await core.renamePlaylist(pid(id), name.trim())))),
+	setPlaylistCover: (id, jpeg) => change(async () => took(await core.setPlaylistCover(pid(id), jpeg))),
 	deletePlaylist: (id) => change(async () => took(await core.deletePlaylist(pid(id)))),
 	keepSongs: (items) =>
 		change(async () => {
@@ -1186,6 +1231,8 @@ const sources: SourcesAPI = {
 
 const LIBRARY_RESULTS = 50;
 const ADDON_RESULTS = 25;
+/** How long YouTube Music's "Albums" filter is waited for, from when the search starts (it is asked beside the rest). */
+const ALBUMS_WAIT_MS = 3_000;
 const TIERS: Record<string, string> = { low: 'Low', high: 'High', lossless: 'Lossless', hires: 'Hi-res' };
 
 const search: SearchAPI = {
@@ -1194,23 +1241,33 @@ const search: SearchAPI = {
 		if (!query) return emptySearch();
 		const here = await core.searchLibrary(query, LIBRARY_RESULTS, opts?.signal);
 		const lib: SearchSection = { sourceId: LIB_REF, name: 'Your library', items: here.rows.map(itemOfRow) };
-		const artists: SearchArtist[] = here.artists.map((a) => ({ sourceId: LIBRARY_SOURCE, id: String(a.id), name: a.name, ...(artOf(a.art) ? { artwork: artOf(a.art) } : {}) }));
+		const mine: RankedArtist[] = here.artists.map((a) => ({ sourceId: LIBRARY_SOURCE, id: String(a.id), name: a.name, ...(artOf(a.art) ? { artwork: artOf(a.art) } : {}), ...(channelArtist(a) ? { channel: true } : {}) }));
 		const albums: SearchAlbum[] = here.albums.map((a) => ({ sourceId: LIBRARY_SOURCE, id: String(a.id), title: a.title, artist: a.artist, ...(a.year ? { year: a.year } : {}), ...(artOf(a.art) ? { artwork: artOf(a.art) } : {}) }));
-		// The card at the top is the artist or the album whose name is what was typed; else the first song.
-		// ("lanterns" names The Lanterns: a leading article is not part of what is typed.)
-		const bare = (s: string) => fold(s).replace(/^(?:the|a|an)\s+(?=\S)/, '');
-		const typed = bare(query);
-		const named = artists.find((a) => bare(a.name) === typed);
-		const titled = albums.find((a) => bare(a.title) === typed);
-		const topPick: TopPick = named ? { kind: 'artist', artist: named } : titled ? { kind: 'album', album: titled } : { kind: 'track' };
-		const found = { artists, albums, playlists: [] as SearchPlaylist[], topPick };
+		// What is shown first is worked out in sources/rank.ts: the card at the top, the artists in order (an uploader's
+		// channel is not one), and the songs with somebody's upload after the catalogue's own.
+		const inLibrary = (a: { sourceId: string }) => a.sourceId === LIBRARY_SOURCE;
+		const uploads = new Set(here.rows.filter(uploadRow).map((r) => itemOfRow(r).key));
 		// The add-ons a search asks: switched on, usable, and offering search. YouTube Music, when it is one of them, is the
 		// catalogue and is asked alone (as on the phone and the web): the other sources are asked for a song only as it
 		// plays, in the listener's order. Without it, the others are searched, in that order.
 		const searchable = get(offline) ? [] : get(addonStore).filter((a) => a.enabled && !a.problem && a.resources.includes('search'));
 		const asked = searchable.some((a) => a.id === core.YOUTUBE) ? searchable.filter((a) => a.id === core.YOUTUBE) : searchable;
-		if (!asked.length) return { top: mergeTop([lib]), ...found, bySource: [lib], failed: [], pending: [] };
-		opts?.onLibrary?.({ top: mergeTop([lib]), ...found, bySource: [lib], failed: [], pending: asked.map((a) => a.name) });
+		// With YouTube Music as the catalogue, what was found is put in order by how well it answers the words typed, as on the
+		// phone (rank.ts, relevance). Without it (other add-ons, offline, local files only) everything is as it was.
+		const byTube = asked.some((a) => a.id === core.YOUTUBE);
+		// Until a catalogue has answered, only a name typed in full is the card at the top (so the card does not change
+		// under the listener a moment later); with none to ask, the library's best-named artist is.
+		const answer = (sections: SearchSection[], theirArtists: SearchArtist[], theirAlbums: SearchAlbum[], catalogue: { firstArtist?: SearchArtist | null; firstAlbum?: SearchAlbum | null } | null, waiting = false) => {
+			const by = byTube ? byWords : byName;
+			const artists = rankArtists(mine, theirArtists, query, catalogue?.firstArtist, by);
+			const topPick = pickTop(query, artists, albums, waiting ? {} : catalogue, inLibrary, by);
+			// Each source's songs best first before they are merged: the merge still starts with the library's.
+			const ranked = byTube ? sections.map((s) => ({ ...s, items: rankSongs(s.items, query) })) : sections;
+			const top = mergeSongs(ranked, (it) => uploads.has(it.key), undefined, topPick.kind === 'artist' ? topPick.artist.name : undefined);
+			return { top, artists, albums: byTube ? rankAlbums(albums, theirAlbums, query) : mergeAlbums(albums, theirAlbums), topPick };
+		};
+		if (!asked.length) return { ...answer([lib], [], [], null), playlists: [], bySource: [lib], failed: [], pending: [] };
+		opts?.onLibrary?.({ ...answer([lib], [], [], null, true), playlists: [], bySource: [lib], failed: [], pending: asked.map((a) => a.name) });
 
 		const failed: SearchResult['failed'] = [];
 		// YouTube Music, when it is one of them, is also asked for the albums, artists and playlists the text names. Its
@@ -1229,6 +1286,10 @@ const search: SearchAPI = {
 					return null;
 				})
 			: Promise.resolve(null);
+		// Its "Albums" filter too, beside it: it lists albums the search for everything does not (a compilation it shows only
+		// as its card). It is given ALBUMS_WAIT_MS; late or failed, the albums are the ones found without it, and nothing is said.
+		let albumsIn = !byTube;
+		const filtered: Promise<core.TubeAlbum[]> = byTube ? inTime((signal) => core.tubeAlbums(query, signal), ALBUMS_WAIT_MS, [], opts?.signal).finally(() => (albumsIn = true)) : Promise.resolve([]);
 		const sections: (SearchSection | null)[] = await Promise.all(
 			asked.map(async (a): Promise<SearchSection | null> => {
 				try {
@@ -1255,30 +1316,27 @@ const search: SearchAPI = {
 		if (!tube && fromCat && catSource) {
 			const theirArtists = fromCat.artists.map((a) => catArtistCard(catSource, a));
 			const theirAlbums = fromCat.albums.map((a) => catAlbumCard(catSource, a));
-			let pick = topPick;
-			const named = theirArtists.find((a) => bare(a.name) === typed);
-			if (pick.kind === 'track' && named) pick = { kind: 'artist', artist: named };
-			return { top: mergeTop(bySource), artists: [...artists, ...theirArtists], albums: [...albums, ...theirAlbums], playlists: [], topPick: pick, bySource, failed, pending: [] };
+			// An extension's catalogue has no card of its own at the top: its artist whose name was typed in full is taken as one.
+			const named = theirArtists.find((a) => nameMatch(a.name, query) === 3);
+			return { ...answer(bySource, theirArtists, theirAlbums, { firstArtist: named ?? null }), playlists: [], bySource, failed, pending: [] };
 		}
-		if (!tube) return { top: mergeTop(bySource), ...found, bySource, failed, pending: [] };
-		// The library's own first, then YouTube Music's. The card at the top: the library's artist or album of that name,
-		// else YouTube Music's when what it puts first is the artist or the album whose name was typed.
+		if (!tube) return { ...answer(bySource, [], mergeTubeAlbums([], (await filtered).map(tubeAlbumCard)), null), playlists: [], bySource, failed, pending: [] };
+		// The card at the top: the library's artist or album of that name, else what YouTube Music puts first when the
+		// typed words name it.
 		const theirArtists = tube.artists.map(tubeArtist);
-		const theirAlbums = tube.albums.map(tubeAlbumCard);
-		let pick = topPick;
-		if (pick.kind === 'track' && tube.top?.kind === 'artist' && bare(tube.top.artist.name) === typed) pick = { kind: 'artist', artist: tubeArtist(tube.top.artist) };
-		if (pick.kind === 'track' && tube.top?.kind === 'album' && bare(tube.top.album.title) === typed) pick = { kind: 'album', album: tubeAlbumCard(tube.top.album) };
+		const first = { firstArtist: tube.top?.kind === 'artist' ? tubeArtist(tube.top.artist) : null, firstAlbum: tube.top?.kind === 'album' ? tubeAlbumCard(tube.top.album) : null };
 		const playlists: SearchPlaylist[] = tube.playlists.map((p) => ({ sourceId: core.YOUTUBE, id: p.id, title: p.title, author: p.author, ...(artOf(p.art) ? { artwork: artOf(p.art) } : {}) }));
-		return {
-			top: mergeTop(bySource),
-			artists: [...artists, ...theirArtists],
-			albums: [...albums, ...theirAlbums],
+		const withAlbums = (filteredAlbums: SearchAlbum[]): SearchResult => ({
+			...answer(bySource, theirArtists, mergeTubeAlbums(tube.albums.map(tubeAlbumCard), filteredAlbums), first),
 			playlists,
-			topPick: pick,
 			bySource,
 			failed,
 			pending: []
-		};
+		});
+		// YouTube Music answered before its "Albums" filter: what it found is shown at once, and the filter's albums join the
+		// row when they come (once), or not at all.
+		if (!albumsIn) opts?.onLibrary?.(withAlbums([]));
+		return withAlbums((await filtered).map(tubeAlbumCard));
 	}
 };
 
@@ -1359,6 +1417,25 @@ const browse: BrowseAPI = {
 			}
 			const p = await core.tubePlaylist(id);
 			return { id, title: p.title, artist: p.author, kind: 'playlist', more: p.more, tracks: p.songs.map(tubeTrack), ...(artOf(p.art) ? { artwork: artOf(p.art) } : {}) };
+		}
+		if (sourceId === core.STASH_TIDAL) {
+			// Stash's Tidal's album page: every song numbered on its disc (a Tidal link opens it).
+			const a = await core.addonAlbum(sourceId, id);
+			const art = artOf(a.art);
+			const tracks: Track[] = a.tracks.map((t) => ({
+				id: t.id,
+				title: t.title,
+				artist: t.artist,
+				...(t.album ? { album: t.album } : {}),
+				...(t.album_id ? { albumId: t.album_id } : {}),
+				...(t.duration_ms ? { durationMs: t.duration_ms } : {}),
+				...(t.isrc ? { isrc: t.isrc } : {}),
+				...(t.explicit ? { explicit: true } : {}),
+				...(artOf(t.art) ? { artwork: artOf(t.art) } : {}),
+				...(t.number ? { trackNumber: t.number } : {}),
+				...(t.volume ? { volumeNumber: t.volume } : {})
+			}));
+			return { id, title: a.title, artist: a.artist, kind: 'album', tracks, volumeCount: a.volume_count, complete: a.complete, ...(a.track_count ? { trackCount: a.track_count } : {}), ...(a.year ? { year: a.year } : {}), ...(art ? { artwork: art } : {}) };
 		}
 		const key = core.mornyeKey(sourceId);
 		if (key !== null) {

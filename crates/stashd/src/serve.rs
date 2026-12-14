@@ -1191,6 +1191,8 @@ pub(crate) struct State {
     pub(crate) sign_in: Option<SignInShell>,
     /// Sessions: where the share service is, and the queue autoplay leaves alone (see [`crate::sessions`]).
     pub(crate) sessions: crate::sessions::Sessions,
+    /// The tip jar's supporters for Home's ticker (`None`: switched off here).
+    pub(crate) supporters: Option<stash_core::supporters::Supporters>,
     /// Stash accounts' mirror: likes, plays and playlists kept alike with the account's other devices (see [`crate::mirror`]).
     pub(crate) mirror: crate::mirror::Mirror,
 }
@@ -1551,6 +1553,7 @@ impl Core {
                 away: crate::away::Away::default(),
                 tidal,
                 sessions: crate::sessions::Sessions::from_env(),
+                supporters: crate::supporters::from_env(),
                 mirror: crate::mirror::Mirror::default(),
             },
         })
@@ -1633,6 +1636,12 @@ impl Core {
 
     /// Sessions through the share service at `base` (`off`: none) in place of the one `STASH_SHARE_URL` names or
     /// stashfm.app: a test's, or one run on this computer (see [`crate::sessions`]).
+    /// The supporters list read from the tip jar at `base` (`off`: none) in place of the live one: a test's stand-in.
+    pub fn with_supporters(mut self, base: &str) -> Self {
+        self.state.supporters = crate::supporters::at(Some(base));
+        self
+    }
+
     pub fn with_share(mut self, base: &str) -> Self {
         self.state.sessions = crate::sessions::Sessions::at(Some(base));
         self
@@ -1804,6 +1813,11 @@ impl Core {
             {
                 let (state, stop) = (&state, &stop);
                 scope.spawn(move || crate::following::run(state, stop));
+            }
+            // Covers for songs brought in from Spotify links without one.
+            {
+                let (state, stop) = (&state, &stop);
+                scope.spawn(move || crate::links::run_art_fill(state, stop));
             }
             // The pages of the artists the listener follows, read from time to time for their new records.
             {
@@ -2044,7 +2058,14 @@ pub(crate) fn player_reply(state: &State) -> Reply {
 fn player_value(state: &State) -> Value {
     match &state.player {
         Ok(player) => {
-            let mut answer = json!(player.state());
+            let playing = player.state();
+            let mut answer = json!(playing);
+            // The song playing may have been queued before its cover was found.
+            if let Some(id) = playing.track.as_ref().filter(|t| t.art.is_none()).and_then(|t| t.id) {
+                if let Some(url) = state.library.lock().unwrap().art_of(&[id]).ok().and_then(|mut art| art.remove(&id)) {
+                    answer["track"]["art"] = json!(url);
+                }
+            }
             answer["available"] = json!(true);
             answer["edits"] = json!(state.edits.load(Ordering::Relaxed));
             answer["station"] = state.radio.summary(player);
@@ -2281,12 +2302,20 @@ fn player_route(state: &State, request: &mut Request, path: &str) -> Result<Opti
             Ok(playing) => {
                 let items = playing.queue_at(offset, limit);
                 let ids: Vec<i64> = items.iter().filter_map(|item| item.id).collect();
-                let here = state.library.lock().unwrap().here_of(&ids)?;
+                // A cover found since the song was queued (a link's songs get theirs in the background).
+                let bare: Vec<i64> = items.iter().filter(|item| item.art.is_none()).filter_map(|item| item.id).collect();
+                let (here, art) = {
+                    let library = state.library.lock().unwrap();
+                    (library.here_of(&ids)?, library.art_of(&bare)?)
+                };
                 items
                     .iter()
                     .enumerate()
                     .map(|(n, item)| {
                         let mut row = json!(item);
+                        if let Some(url) = item.id.filter(|_| item.art.is_none()).and_then(|id| art.get(&id)) {
+                            row["art"] = json!(url);
+                        }
                         row["place"] = json!(offset + n);
                         // It plays with no connection: offline, the others are passed over.
                         row["here"] = json!(plays_here(item, &here));
@@ -2833,6 +2862,12 @@ fn addons_route(
                 }
                 Some(reply_json(200, json!({ "addons": out })))
             }
+            // One album of an add-on's, with its songs (`addon`, `id`): Stash's Tidal's.
+            "/api/addons/album" => Some(crate::tidal::album_reply(
+                state,
+                &param("addon").unwrap_or_default(),
+                &param("id").unwrap_or_default(),
+            )),
             // `q`, and optionally `addon` (ask only that one) and `limit`.
             "/api/addons/search" => {
                 if offline(state) {
@@ -3341,6 +3376,28 @@ fn lists_route(state: &State, request: &mut Request, path: &str) -> Result<Optio
                 "folder" => {
                     library.set_playlist_folder(id, body.get("folder").and_then(Value::as_i64))?
                 }
+                // Its own cover picture (`jpeg`: the bytes in base64; null takes it away). Not an edit of its songs or name.
+                // Only an explicit null takes it away: a missing or non-string `jpeg` is malformed.
+                "cover" => match body.get("jpeg") {
+                    Some(Value::Null) => library.remove_playlist_cover(id)?,
+                    Some(Value::String(text)) => {
+                        use base64::Engine as _;
+                        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text.trim()) else {
+                            return Ok(Some(refuse(400, "the cover is not a picture")));
+                        };
+                        match library.set_playlist_cover(id, &bytes)? {
+                            stash_core::playlist_covers::CoverSet::Set { .. } => true,
+                            stash_core::playlist_covers::CoverSet::NoPlaylist => false,
+                            stash_core::playlist_covers::CoverSet::NotCarried => {
+                                return Ok(Some(refuse(
+                                    400,
+                                    "a cover is a JPEG of at most 300,000 bytes",
+                                )));
+                            }
+                        }
+                    }
+                    _ => return Ok(Some(refuse(400, "the cover is a picture in base64, or null to take it away"))),
+                },
                 "add" => {
                     let ids: Vec<i64> = body
                         .get("ids")
@@ -3482,6 +3539,12 @@ fn route(state: &State, request: &mut Request) -> Result<(Reply, bool)> {
     if let Some(response) = player_route(state, request, &path)? {
         return Ok((response, false));
     }
+    if let Some(response) = crate::supporters::route(state, request, &path)? {
+        return Ok((response, false));
+    }
+    if let Some(response) = crate::community::route(state, request, &path)? {
+        return Ok((response, false));
+    }
     if let Some(response) = crate::sessions::route(state, request, &path)? {
         return Ok((response, false));
     }
@@ -3521,6 +3584,9 @@ fn route(state: &State, request: &mut Request) -> Result<(Reply, bool)> {
         return Ok((response, false));
     }
     if let Some(response) = crate::following::route(state, request, &path)? {
+        return Ok((response, false));
+    }
+    if let Some(response) = crate::links::route(state, request, &path)? {
         return Ok((response, false));
     }
     // Before one artist's page (/api/artists/{id}), which "followed" is not.
@@ -3610,6 +3676,16 @@ fn route(state: &State, request: &mut Request) -> Result<(Reply, bool)> {
                     // The picture of a file changes only when the file does; the window may keep it for the hour.
                     Some(cover) => reply_picture(cover.content_type, cover.bytes),
                     None => refuse(404, "this file has no picture"),
+                },
+                false,
+            ));
+        }
+        // A playlist's own cover picture (`playlist_covers`): changes with the picture, whose hash the address carries (`?v=`).
+        if let Some(id) = one("/api/art/playlist/") {
+            return Ok((
+                match library().playlist_cover(id)? {
+                    Some(cover) => reply_picture("image/jpeg", cover.jpeg),
+                    None => refuse(404, "this playlist has no cover"),
                 },
                 false,
             ));
@@ -3775,6 +3851,14 @@ fn route(state: &State, request: &mut Request) -> Result<(Reply, bool)> {
             200,
             json!({ "lrclib": library().setting(LRCLIB_SETTING)?.as_deref() != Some("0") }),
         ),
+        (Method::Get, "/api/settings/community") => {
+            reply_json(200, json!({ "on": crate::community::switched_on(&library())? }))
+        }
+        (Method::Post, "/api/settings/community") => {
+            let on = body_json(request)?.get("on").and_then(Value::as_bool).unwrap_or(true);
+            library().set_setting(crate::community::SETTING, if on { "1" } else { "0" })?;
+            reply_json(200, json!({ "on": on }))
+        }
         // The artists each credit names (two or more), each with their artist here when the library knows them by
         // themselves: the window links each name to its own page. One credit names one artist: no parts.
         (Method::Post, "/api/credits") => {

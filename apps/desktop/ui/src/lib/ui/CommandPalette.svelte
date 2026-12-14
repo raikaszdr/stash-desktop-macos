@@ -15,6 +15,8 @@
 	import { BROWSE, keysFor, type BrowseId } from '../desktop/library-sections';
 	import { folders } from '../desktop/folders.svelte';
 	import { importPlaylistFile } from '../desktop/playlist-files';
+	import { settingsCtx } from '../../routes/settings/context';
+	import { CAT_NAMES, hrefOf, search as searchSettings, shown } from '../../routes/settings/search-index';
 
 	/** `keys`: the keys that do it anywhere in the window, said beside it. */
 	type Choice = { id: string; group: string; icon: IconName; label: string; sub?: string; keys?: Keys; run: () => void };
@@ -43,11 +45,11 @@
 			list.push({ id: 'next', group: 'Commands', icon: 'skip_next', label: 'Next song', keys: K.next, run: () => player.next() });
 			list.push({ id: 'prev', group: 'Commands', icon: 'skip_previous', label: 'Previous song', keys: K.prev, run: () => player.prev() });
 			const liked = L.isLiked(s.current);
-			list.push({ id: 'like', group: 'Commands', icon: liked ? 'favorite' : 'favorite_border', label: liked ? 'Remove the song playing from Likes' : 'Like the song playing', sub: s.current.title, run: () => void L.toggleLike(s.current!) });
+			list.push({ id: 'like', group: 'Commands', icon: liked ? 'check_circle' : 'add_circle_outline', label: liked ? 'Remove the song playing from Likes' : 'Like the song playing', sub: s.current.title, run: () => void L.toggleLike(s.current!) });
 			list.push({ id: 'now', group: 'Commands', icon: 'open_in_full', label: 'Now playing', run: go('/now') });
 			if (R.ready && player.canRadio(s.current)) {
 				const current = s.current;
-				list.push({ id: 'radio', group: 'Commands', icon: 'radio', label: 'Start radio from the song playing', sub: current.title, run: () => void player.startRadio(current) });
+				list.push({ id: 'radio', group: 'Commands', icon: 'sensors', label: 'Start radio from the song playing', sub: current.title, run: () => void player.startRadio(current) });
 			}
 		}
 		if (s.station) {
@@ -80,9 +82,9 @@
 			['Home', '/', 'home'],
 			['Search', '/search', 'search', K.search],
 			...BROWSE.map((b): [string, string, IconName, Keys] => [`Library › ${b.label}`, `/library?tab=${b.id}`, SECTION_ICON[b.id], keysFor(b.id).split('+')]),
-			['Liked songs', '/library?tab=likes', 'favorite'],
+			['Liked songs', '/library?tab=likes', 'check_circle'],
 			['History', '/library?tab=history', 'history'],
-			...(ui.local ? [] : ([['Downloads', '/library?tab=downloads', 'download'], ['Not found', '/library?tab=notfound', 'search']] as [string, string, IconName][])),
+			...(ui.local ? [] : ([['Downloads', '/library?tab=downloads', 'download'], ['Not found', '/library?tab=downloads&section=notfound', 'search']] as [string, string, IconName][])),
 			['Statistics', '/stats', 'leaderboard'],
 			['Settings', '/settings', 'settings', K.settings],
 			['Settings › Sound', '/settings#sound', 'settings'],
@@ -115,6 +117,8 @@
 		const typed = q.trim();
 		if (!typed) return commands.filter((c) => c.group === 'Commands').concat(commands.filter((c) => c.group === 'Library'), commands.filter((c) => c.group === 'Go to').slice(0, 9));
 		const out: Choice[] = commands.filter((c) => matches(c.label, typed)).slice(0, 6);
+		// A setting, by its name or what people call it (the rows Settings itself finds): straight to it.
+		for (const e of searchSettings(typed, shown(settingsCtx())).slice(0, 4)) out.push({ id: `set:${e.cat}:${e.target}`, group: 'Settings', icon: 'settings', label: e.label, sub: `Settings › ${CAT_NAMES[e.cat]}`, run: go(hrefOf(e)) });
 		if (found) {
 			const songs = found.rows.slice(0, 6);
 			songs.forEach((r) =>

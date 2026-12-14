@@ -7,7 +7,7 @@
  * music folders, import and export) read their pages from here directly.
  */
 
-type Shell = { __STASH_CORE__?: string; __STASH_BENCH__?: boolean; __STASH_KEY__?: string };
+type Shell = { __STASH_CORE__?: string; __STASH_BENCH__?: boolean; __STASH_KEY__?: string; __STASH_NATIVE_FRAME__?: boolean };
 const shell: Shell = typeof window === 'undefined' ? {} : (window as unknown as Shell);
 const params = new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
 
@@ -23,6 +23,8 @@ export function at(path: string): string {
 
 /** The page was asked to measure itself: `?bench`, or the shell said so. */
 export const measuring = shell.__STASH_BENCH__ === true || params.has('bench');
+/** The window has the system's own frame and buttons (macOS), so the page draws no top bar of its own. Set by the shell. */
+export const nativeFrame = shell.__STASH_NATIVE_FRAME__ === true;
 
 /** A request the core (or an add-on behind it) refused, in words for the listener. */
 export class Refused extends Error {
@@ -137,6 +139,8 @@ export type PlaylistRow = {
 	/** The list of a source's it follows ("youtube:VL…"), and when that was last read. */
 	follows?: string;
 	follows_checked_ms?: number;
+	/** Its own cover picture, when it has one: the picture's hash (it changes with the picture). */
+	cover?: string;
 };
 
 /** A playlist folder (the core's `folders.rs`). */
@@ -336,6 +340,15 @@ export const removeSongs = (what: DeleteWhat, opts: { playlists?: boolean; files
 export const createPlaylist = (name: string) => post<Changed>('/api/playlists', { name });
 /** Follows the YouTube Music playlist `id` ("VL…"), or reads it again: the answer's `id` is the playlist that follows it. */
 export const followTube = (id: string) => post<Changed & { changed?: boolean }>('/api/youtube/follow', { id });
+/** A pasted Spotify or YouTube Music link, read: what it is and its songs. Nothing is changed. */
+export type LinkSong = { title: string; artist: string; album: string | null; duration_ms: number | null; art: string | null };
+/** A Tidal link: it opens an album page (`album` is the id the source's album page takes). */
+export type LinkOpen = { kind: 'open'; source: string; album: string; track: string | null };
+export type LinkRead = { kind: 'playlist' | 'album' | 'song'; name: string; byline: string | null; cover: string | null; service: string; partial: boolean; songs: LinkSong[] };
+export const readLink = (text: string) => post<LinkRead | LinkOpen>('/api/links/read', { text });
+/** Brings a pasted link into the library (a playlist or album becomes a playlist) and, with `download`, onto the downloads list. */
+export type LinkAdded = Changed & { playlist: number | null; kind: LinkRead['kind']; name: string; songs: number; queued: number };
+export const addLink = (text: string, download: boolean) => post<LinkAdded>('/api/links/add', { text, download });
 /** An artist the listener follows: the source whose page it is ("youtube") and its name for them ("UC…"), and when
  * their page was last read (null: not yet). */
 export type FollowedArtist = { source: string; id: string; name: string; art: string | null; followed_at_ms: number; checked_ms: number | null };
@@ -470,6 +483,10 @@ export const removeScrobbling = (id: number) => post<Targets>(`/api/scrobbling/$
 /** Asks a service again now, though it was left a while after it could not take plays. */
 export const scrobbleAgain = (id: number) => post<Targets>(`/api/scrobbling/${id}/again`, {});
 export const renamePlaylist = (id: number, name: string) => post<Changed>(`/api/playlists/${id}/rename`, { name });
+/** Gives a playlist its own cover (`jpeg`: the picture's bytes in base64), or takes it away (null). */
+export const setPlaylistCover = (id: number, jpeg: string | null) => post<Changed>(`/api/playlists/${id}/cover`, { jpeg });
+/** Where the core serves a playlist's own cover; `v` (the picture's hash) makes a new picture a new address. */
+export const playlistCoverUrl = (id: number, v: string) => at(`/api/art/playlist/${id}?v=${encodeURIComponent(v)}`);
 export const deletePlaylist = (id: number) => post<Changed>(`/api/playlists/${id}/delete`, {});
 export const addToPlaylist = (id: number, ids: number[]) => post<Changed>(`/api/playlists/${id}/add`, { ids });
 /** Takes the song at place `index` (0 is the top) out of a playlist. */
@@ -639,6 +656,8 @@ export type TubeDiscography = { id: string; name: string; albums: TubeAlbum[]; w
 export type TubePlaylistPage = TubePlaylist & { songs: TubeSong[]; more: boolean };
 const tube = (what: string, id: string) => `/api/youtube/${what}?id=${encodeURIComponent(id)}`;
 export const tubeSearch = (query: string, signal?: AbortSignal) => get<TubeFound>(`/api/youtube/search?q=${encodeURIComponent(query)}`, signal);
+/** What YouTube Music's "Albums" filter finds (its first ten): albums its search for everything does not list. */
+export const tubeAlbums = (query: string, signal?: AbortSignal) => get<{ albums: TubeAlbum[] }>(`/api/youtube/albums?q=${encodeURIComponent(query)}`, signal).then((r) => r.albums);
 export const tubeAlbum = (id: string) => get<TubeAlbumPage>(tube('album', id));
 export const tubeArtist = (id: string) => get<TubeArtistPage>(tube('artist', id));
 export const tubePlaylist = (id: string) => get<TubePlaylistPage>(tube('playlist', id));
@@ -699,6 +718,23 @@ export type TubeFallback = {
 export const tubeFallback = () => get<TubeFallback>('/api/youtube/ytdlp');
 export const setTubeFallback = (on: boolean) => post<TubeFallback>('/api/youtube/ytdlp', { on });
 export const fetchTubeFallback = () => post<TubeFallback>('/api/youtube/ytdlp/install', {});
+
+/** An album of Stash's Tidal: its songs in the album's order, each with its number and disc. */
+export type AddonAlbumTrack = FoundTrack & { isrc: string | null; album_id: string | null; number: number | null; volume: number | null };
+export type AddonAlbum = {
+	id: string;
+	title: string;
+	artist: string;
+	year: number | null;
+	release_date: string | null;
+	art: string | null;
+	explicit: boolean;
+	track_count: number | null;
+	volume_count: number;
+	complete: boolean;
+	tracks: AddonAlbumTrack[];
+};
+export const addonAlbum = (addon: string, id: string) => get<AddonAlbum>(`/api/addons/album?addon=${encodeURIComponent(addon)}&id=${encodeURIComponent(id)}`);
 
 /** Asks one add-on for tracks. */
 export const searchAddon = (id: string, query: string, limit: number, signal?: AbortSignal) =>
@@ -911,6 +947,11 @@ export type Downloads = {
 	now: { id: number; bytes: number; of: number | null } | null;
 	/** Saving waits after trouble with an add-on (its allowance is spent, it could not be reached): why, and until when. */
 	held?: { why: string; until_ms: number } | null;
+	/** The listener paused saving: the list waits as it is. */
+	paused?: boolean;
+	/** The extensions that ask for their verification again, and how many songs wait for one (the rest go on). */
+	verify?: { key: string; name: string }[];
+	verify_waiting?: number;
 	folder: string;
 	queued?: number;
 };
@@ -921,6 +962,8 @@ export const saveSongs = (what: { ids: number[] } | { liked: true } | { playlist
 export const unsaveSongs = (ids: number[]) => post<Downloads>('/api/downloads/remove', { ids });
 /** Songs that were not saved, back on the list (all of them without `ids`). */
 export const retrySaving = (ids: number[] = []) => post<Downloads>('/api/downloads/retry', { ids });
+/** Pauses saving, or goes on with it; the list is kept either way. */
+export const pauseSaving = (on: boolean) => post<Downloads>('/api/downloads/pause', { on });
 /** Where new songs are saved: a folder, or one picked in the system's dialog. */
 export const setDownloadsFolder = (where: { folder: string } | { pick: true }) => post<Downloads>('/api/downloads/folder', where);
 
@@ -975,6 +1018,16 @@ export const startRadio = (body: RadioStart) => post<{ station: Station | null }
 export const stopRadio = () => post<{ removed: number }>('/api/radio/stop', {});
 /** Opens the station's seed on Last.fm: the window's shell opens it (`opened`), else the page is given the address. */
 export const openLastfm = () => post<{ opened?: boolean; url?: string }>('/api/radio/lastfm', {});
+/** The Ko-fi supporters for Home's ticker (the core asks the tip jar and keeps the answer ten minutes); refused offline. */
+export const supporters = () =>
+	get<{
+		supporters: { name: string; amountUsd: number; message: string }[];
+		/** The ticker's remote announcements and cadence; absent when the tip jar sent none (the page keeps its built-in lines). */
+		announcements?: { id: string; text: string; from?: string; until?: string; apps?: string[] }[];
+		every?: number;
+	}>('/api/supporters');
+/** Opens the support page: the window's shell opens it (`opened`), else the page is given the address. The core takes no address. */
+export const openSupport = () => post<{ opened?: boolean; url?: string }>('/api/support/open', {});
 /** Whether closing the window keeps Stash playing in the tray. */
 export const windowSettings = () => get<{ tray: boolean }>('/api/settings/window');
 /** Whether there is a mini player to switch to (only inside the desktop window), and the switch between it and the full window. */
@@ -985,6 +1038,9 @@ export const setWindowSettings = (tray: boolean) => post<{ tray: boolean }>('/ap
 /** Whether lyrics are looked up on LRCLIB when no add-on has them. */
 export const lyricsSettings = () => get<{ lrclib: boolean }>('/api/settings/lyrics');
 export const setLyricsSettings = (lrclib: boolean) => post<{ lrclib: boolean }>('/api/settings/lyrics', { lrclib });
+/** Whether Home shows Community (its live sessions, playlists and songs); on unless switched off. */
+export const communitySettings = () => get<{ on: boolean }>('/api/settings/community');
+export const setCommunitySettings = (on: boolean) => post<{ on: boolean }>('/api/settings/community', { on });
 
 // ---- Songs kept as they were played from an add-on
 
@@ -1027,8 +1083,10 @@ export async function setSessionListening(on: boolean): Promise<void> {
 }
 /** Adds songs to the queue: at its end, or (`next`) right after the one playing. */
 export const enqueue = (items: PlayEntry[], next: boolean) => told('/api/player/enqueue', { items, next });
-/** Songs told by what they are (a session's requests), found as the phone's are; at most 100 at once. */
-export const enqueueSongs = (songs: DescribedSong[], next: boolean) => told('/api/player/enqueue', { songs, next });
+/** Songs told by what they are (a session's requests), found as the phone's are; at most 100 at once. Also answers `qids`: the queue ids of
+ * the songs added (`q<qid>` in the window), in order. */
+export const enqueueSongs = (songs: DescribedSong[], next: boolean) =>
+	post<Partial<CorePlayer> & { qids?: number[] }>('/api/player/enqueue', { songs, next }).then((a) => ({ ...whole(a), qids: a.qids ?? [] }));
 export const removeFromQueue = (index: number) => told('/api/player/remove', { index });
 export const moveInQueue = (from: number, to: number) => told('/api/player/move', { from, to });
 
@@ -1156,14 +1214,15 @@ export type DescribedSong = { title: string; artist: string; album?: string; isr
 
 /**
  * Plays songs described by someone else (a session's): the library's own copy when it has the song, else found through the
- * add-ons. Not grown by autoplay. Answers the queue ids of the songs queued (`q<qid>` in the window), in order.
+ * add-ons. Not grown by autoplay, unless `autoplay` is true (a Community post's own queue is the listener's). Answers the queue ids of the songs queued (`q<qid>` in the window), in order.
  */
-export const playSongs = (songs: DescribedSong[], o: { at?: number; positionMs?: number; play?: boolean; from?: string } = {}) =>
+export const playSongs = (songs: DescribedSong[], o: { at?: number; positionMs?: number; play?: boolean; from?: string; autoplay?: boolean } = {}) =>
 	post<{ queued: number; qids?: number[]; start_qid?: number | null }>('/api/player/songs', {
 		songs,
 		at: o.at ?? 0,
 		position_ms: Math.max(0, Math.round(o.positionMs ?? 0)),
 		play: o.play !== false,
+		...(o.autoplay ? { autoplay: true } : {}),
 		...(o.from ? { from: o.from } : {})
 	});
 

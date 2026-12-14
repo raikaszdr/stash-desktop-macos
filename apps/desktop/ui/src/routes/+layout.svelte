@@ -9,12 +9,14 @@
 	import { afterNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { player, problems, readOffline } from '../lib/app';
-	import { measuring } from '../lib/core';
+	import { measuring, nativeFrame } from '../lib/core';
 	import Header from '../lib/ui/Header.svelte';
 	import NowPlaying from '../lib/ui/NowPlaying.svelte';
 	import Panel from '../lib/ui/Panel.svelte';
 	import PlayerBar from '../lib/ui/PlayerBar.svelte';
 	import Sidebar from '../lib/ui/Sidebar.svelte';
+	import Resizer from '../lib/ui/Resizer.svelte';
+	import TitleBar from '../lib/ui/TitleBar.svelte';
 	import CommandPalette from '../lib/ui/CommandPalette.svelte';
 	import KeysSheet from '../lib/ui/KeysSheet.svelte';
 	import { sectionForKey } from '../lib/desktop/library-sections';
@@ -66,7 +68,9 @@
 	});
 	/** The mini player's window: the page alone, none of the full window around it. */
 	const mini = $derived(page.url.pathname === '/mini');
-	const framed = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && !measuring;
+	/** In the desktop shell on Windows and Linux: the window has no system frame, so it draws its own top bar ([TitleBar]).
+	 *  On macOS the window keeps the system's frame (the shell says so, `nativeFrame`), and the page draws none. */
+	const framed = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && !measuring && !nativeFrame;
 	const size = $derived(ui.size);
 	const hasBar = $derived(!!S.v.current);
 	const panelCollapsed = $derived(!ui.panelOpen && !ui.sheetMode);
@@ -264,8 +268,8 @@
 {:else}
 <div class="wp stage wp-frame" class:framed style="{paletteStyle(palette, ui.light)};--wm-ink:{wmInk}" data-size={size}>
 	<a class="skip" href="#main">Skip to content</a>
-	
-	<div class="wp-g" class:np class:pn-none={panelCollapsed && !np} class:has-bar={hasBar} class:rail={ui.sideFolded}>
+	{#if framed}<TitleBar />{/if}
+	<div class="wp-g" class:np class:pn-none={panelCollapsed && !np} class:has-bar={hasBar} class:rail={ui.sideFolded} style="--sw-u:{ui.cols.side}px;--qw-u:{ui.cols.queue}px">
 		{#if !np}<Sidebar />{/if}
 		{#if !np}<Header bind:this={header} />{/if}
 		<main class="main" id="main" tabindex="-1" bind:this={mainEl}>
@@ -276,6 +280,7 @@
 			</div>
 		</main>
 		<Panel />
+		{#if !np}<Resizer edge="side" /><Resizer edge="queue" />{/if}
 		{#if np}{#if roomFull}{#if RoomFull}{@const R = RoomFull}<R />{/if}{:else}<NowPlaying />{/if}{/if}
 		{#if !np}<PlayerBar />{/if}
 	</div>

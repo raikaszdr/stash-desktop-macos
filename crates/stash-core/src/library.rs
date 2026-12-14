@@ -159,6 +159,10 @@ pub struct PlaylistRow {
     /// The folder it is in (`folders.rs`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<i64>,
+    /// Its own cover picture, when it has one (`playlist_covers.rs`): the picture's hash, which changes with the picture, so a
+    /// window knows to ask for it again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
 }
 
 /// What the library knows a song by, for asking an add-on for it.
@@ -701,6 +705,19 @@ impl Library {
         Ok(here)
     }
 
+    /// The cover of each of these tracks as the library now has it (the ones with none are left out). A queue keeps
+    /// the cover a song had when it was queued; a cover found since is read here.
+    pub fn art_of(&self, ids: &[i64]) -> Result<std::collections::HashMap<i64, String>> {
+        let mut stmt = self.conn.prepare_cached(concat!("SELECT ", art!(), " FROM tracks t WHERE t.id = ?1"))?;
+        let mut art = std::collections::HashMap::new();
+        for id in ids {
+            if let Some(url) = stmt.query_row([id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten() {
+                art.insert(*id, url);
+            }
+        }
+        Ok(art)
+    }
+
     /// The tracks with these ids as a queue plays them, in the order asked. Ids the library does not have, tracks
     /// whose file is marked missing, and tracks that are not files (add-on tracks need their add-on asked first) are
     /// left out.
@@ -742,7 +759,8 @@ impl Library {
             "SELECT p.id, p.name, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id = p.id),
                     p.follow_id IS NOT NULL OR p.source_list IS NOT NULL,
                     p.external_id, p.created_at_ms, p.updated_at_ms, p.rules, p.download, p.folder_id,
-                    p.source_list, p.source_checked_ms
+                    p.source_list, p.source_checked_ms,
+                    (SELECT c.sha FROM playlist_covers c WHERE c.playlist_id = p.id)
              FROM playlists p ORDER BY p.position, p.id",
         )?;
         let mut rows = stmt
@@ -763,6 +781,7 @@ impl Library {
                     folder: r.get(9)?,
                     follows: r.get(10)?,
                     follows_checked_ms: r.get(11)?,
+                    cover: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

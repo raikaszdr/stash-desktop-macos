@@ -9,7 +9,7 @@ repository.workspace = true
 anyhow = "1.0.104"
 stash-core = { version = "0.1.0", path = "../../../crates/stash-core" }
 stashd = { path = "../../../crates/stashd" }
-tauri = { version = "2.12.5", features = ["tray-icon", "devtools"] }
+tauri = { version = "2.12.5", features = ["tray-icon"] }
 tauri-plugin-window-state = "2"
 tauri-plugin-single-instance = "2.5.5"
 souvlaki = "0.9.3"
@@ -26,3 +26,5 @@ tauri-build = { version = "2.7.4", features = [] }
 # Serve the built UI from inside the program (no dev server).
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# The page inspector in a release build (STASH_DEVTOOLS=1 opens it). Off in what ships; a debug build always has it.
+devtools = ["tauri/devtools"]

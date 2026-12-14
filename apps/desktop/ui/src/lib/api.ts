@@ -108,6 +108,12 @@ export interface PlayerAPI {
 	playAll(items: LibraryItem[], opts?: PlayOptions): Promise<void>;
 	/** A list's Shuffle button: shuffle on, and the list plays from a song picked at random. */
 	shuffleAll(items: LibraryItem[], opts?: PlayOptions): Promise<void>;
+	/**
+	 * Plays songs known only by their description (a Community post's): the library's own copy, else one found through the add-ons. The
+	 * first 100 start the queue, the rest follow in chunks of 100. Answers the queue ids of the songs queued (`q<qid>`, as `QueueItem.qid`),
+	 * in order; none when the pick was refused (tuned in to a session) or the core could not find any.
+	 */
+	playDescribed(items: LibraryItem[], start: number, opts?: PlayOptions): Promise<string[]>;
 	/** Replaces the queue with the whole library in title order and plays from row `offset` (the list is too long to hand over song by song). */
 	playLibrary(offset: number, opts?: PlayOptions): Promise<void>;
 	/** Replaces the queue with these rows of the library, in this order, and plays from `startIndex` (Statistics' lists). */
@@ -171,7 +177,8 @@ export interface SearchAPI {
 	/**
 	 * Per-source sections ("Your library", then each add-on) plus a merged "Top results"; `failed` lists add-ons that did not answer.
 	 * The library answers at once and an add-on can take seconds: `onLibrary` is handed the library's part as soon as it is there
-	 * (only when add-ons are still being asked).
+	 * (only when add-ons are still being asked); and again YouTube Music's answer, when it comes before its "Albums" filter's
+	 * (whose albums the last answer adds).
 	 */
 	search(q: string, opts?: { signal?: AbortSignal; onLibrary?: (r: SearchResult) => void }): Promise<SearchResult>;
 }
@@ -204,6 +211,10 @@ export type Playlist = {
 	download?: boolean;
 	/** The folder it is in (`PlaylistFolder`). */
 	folder?: number;
+	/** The id it had where it was brought in from ("spotify-37i9…", "youtube-RD…", "stash-mix-…"), as the core keeps it. */
+	external?: string;
+	/** Its own cover (an address the window loads), shown in place of the mosaic of its songs' covers. */
+	cover?: string;
 };
 
 /** A folder of playlists: this computer's own grouping (the phone and the web player have none). */
@@ -230,6 +241,8 @@ export interface LibraryAPI {
 	createPlaylist(name: string): Promise<Playlist>;
 	/** Follows a YouTube Music playlist (or reads it again): a playlist of yours whose songs are that list's, kept up to date. */
 	followTube(id: string): Promise<Playlist>;
+	/** Brings a pasted link into the library; answers the playlist it became (none for a song), its songs and how many went on the downloads list. */
+	addLink(text: string, download: boolean): Promise<{ playlist: string | null; name: string; songs: number; queued: number }>;
 	/** The artists the listener follows, by name. */
 	followed: Readable<FollowedArtist[]>;
 	/** Records by followed artists that came out lately, the newest first (Home's "New releases"). */
@@ -241,6 +254,8 @@ export interface LibraryAPI {
 	createSmartPlaylist(name: string, rules: SmartRules): Promise<Playlist>;
 	setPlaylistRules(id: string, rules: SmartRules): Promise<void>;
 	renamePlaylist(id: string, name: string): Promise<void>;
+	/** Gives a playlist its own cover (`jpeg`: the picture's bytes in base64, 512 px at quality 85), or takes it away (null). */
+	setPlaylistCover(id: string, jpeg: string | null): Promise<void>;
 	deletePlaylist(id: string): Promise<void>;
 	addToPlaylist(id: string, items: LibraryItem[]): Promise<void>;
 	/** Puts songs found elsewhere (an album of YouTube Music's, of an extension's) in the library: they are its songs from then on. */

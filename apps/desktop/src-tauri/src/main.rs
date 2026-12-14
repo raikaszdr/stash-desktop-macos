@@ -156,8 +156,8 @@ fn main() -> Result<()> {
                     .with_shortcuts(shortcuts::keys_shell(app.handle().clone(), port))
                     .with_opener(Arc::new(move |link: &str| {
                         use tauri_plugin_opener::OpenerExt;
-                        // Only Last.fm's pages, whatever asks.
-                        link.starts_with("https://www.last.fm/")
+                        // Only Last.fm's pages and the support page, whatever asks (see `stash_core::supporters::may_open`).
+                        stash_core::supporters::may_open(link)
                             && opener.opener().open_url(link, None::<&str>).is_ok()
                     }))
             };
@@ -169,19 +169,29 @@ fn main() -> Result<()> {
                     }
                 })?;
             // Set before any of the page's own script runs.
-            let script = format!("window.__STASH_CORE__ = 'http://127.0.0.1:{port}'; window.__STASH_KEY__ = '{key}'; window.__STASH_BENCH__ = {measuring};");
-            let window = WebviewWindowBuilder::new(app, windows::MAIN, WebviewUrl::App("index.html".into()))
+            // macOS keeps the system's window frame (the traffic lights on the left). Windows and Linux have none: the page
+            // draws its own top bar (TitleBar.svelte), with the window's three buttons. The page is told which it is.
+            let native_frame = cfg!(target_os = "macos");
+            let script = format!(
+                "window.__STASH_CORE__ = 'http://127.0.0.1:{port}'; window.__STASH_KEY__ = '{key}'; window.__STASH_BENCH__ = {measuring}; window.__STASH_NATIVE_FRAME__ = {native_frame};"
+            );
+            let builder = WebviewWindowBuilder::new(app, windows::MAIN, WebviewUrl::App("index.html".into()))
                 .title("Stash")
                 .inner_size(1400.0, 900.0)
                 .min_inner_size(640.0, 400.0)
-                // Native macOS fullscreen (and elsewhere): hide the menu bar + Dock; fill the display. See View::Maximize for toggle.
-                .fullscreen(true)
-                // Native window frame + controls (macOS traffic lights on the left); no custom duplicate title bar.
-                .decorations(true)
+                // Without a system frame the edges still resize the window, and Windows still gives it its shadow.
+                .decorations(native_frame)
                 .shadow(true)
-                .initialization_script(&script)
-                .build()?;
-            if std::env::var_os("STASH_DEVTOOLS").is_some_and(|v| v == "1") && let Some(w) = app.get_webview_window(windows::MAIN) { w.open_devtools(); }
+                .initialization_script(&script);
+            // macOS only (the port's choice): the window opens in the system's own full screen, the menu bar and the Dock hidden.
+            #[cfg(target_os = "macos")]
+            let builder = builder.fullscreen(true);
+            let window = builder.build()?;
+            // The page inspector: every debug build has it, a release build only when built with `--features devtools`.
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            if std::env::var_os("STASH_DEVTOOLS").is_some_and(|v| v == "1") {
+                window.open_devtools();
+            }
             app.manage(windows::PageScript(script));
             if !measuring {
                 media_controls::start(app.handle().clone(), &window, port);

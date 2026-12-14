@@ -15,22 +15,25 @@
 	import Icon from '../../lib/ui/Icon.svelte';
 	import type { IconName } from '../../lib/ui/icons';
 	import Appearance from './Appearance.svelte';
+	import FromStash from './FromStash.svelte';
 	import Library from './Library.svelte';
 	import Playback from './Playback.svelte';
 	import Sound from './Sound.svelte';
 	import HowStashRuns from '../../lib/desktop/HowStashRuns.svelte';
+	import GeneralCommunity from './GeneralCommunity.svelte';
 	import YourPhone from '../../lib/desktop/YourPhone.svelte';
 	import { L, ui } from '../../lib/ui/state.svelte';
 	import Cover from '../../lib/ui/Cover.svelte';
 	import { listenerCovers, tiles } from '../../lib/account/covers';
 	import YourStash from './YourStash.svelte';
+	import SettingsSearch from './SettingsSearch.svelte';
+	import type { Cat } from './search-index';
 	import Sources from './Sources.svelte';
 	import { prefs, readOuts, readUse } from './prefs.svelte';
 	import './settings.css';
 
 	// ---- The categories, and the one shown
 
-	type Cat = 'stash' | 'general' | 'phone' | 'sound' | 'playback' | 'sources' | 'library' | 'scrobbling' | 'shortcuts' | 'appearance' | 'about';
 	const CATS: [Cat, string, IconName][] = [
 		// Stash accounts, first (only in a build with them, and not on the listener's own files only): signed in, its icon is
 		// the ring of the listener's covers.
@@ -118,6 +121,8 @@
 		const mine = ++seeking;
 		let tries = 0;
 		let moved = false;
+		let marked = false;
+		let last = NaN;
 		const stop = () => (moved = true);
 		const events = ['wheel', 'keydown', 'pointerdown'] as const;
 		const quit = () => {
@@ -131,12 +136,28 @@
 				const main = document.getElementById('main');
 				// (16: the part's scroll margin)
 				const off = main ? el.getBoundingClientRect().top - main.getBoundingClientRect().top - 16 : 0;
-				if (Math.abs(off) > 4) el.scrollIntoView({ block: 'start' });
+				// a row inside a shut "Advanced" opens it; the row found is marked once, when it is in place
+				for (let d = el.closest('details'); d && !d.open; d = d.parentElement?.closest('details') ?? null) d.open = true;
+				// (a page too short to scroll further leaves it where it is: that is in place too)
+				if (Math.abs(off) > 4 && off !== last) el.scrollIntoView({ block: 'start' });
+				else if (!marked) mark(el), (marked = true);
+				last = off;
 			}
 			if (++tries < 25) setTimeout(step, 100);
 			else quit();
 		};
 		requestAnimationFrame(step);
+	}
+
+	/** Marks a setting the search led to: its row washes in the accent and fades (a plain outline, held the same time, under reduced motion). */
+	let marker: ReturnType<typeof setTimeout> | undefined;
+	function mark(el: HTMLElement) {
+		const row = el.closest<HTMLElement>('.set-row, .set-part') ?? el;
+		document.querySelectorAll('.set-hit').forEach((x) => x.classList.remove('set-hit'));
+		clearTimeout(marker);
+		void row.offsetWidth; // so the same row marked again plays again
+		row.classList.add('set-hit');
+		marker = setTimeout(() => row.classList.remove('set-hit'), 2400);
 	}
 
 	onMount(() => {
@@ -155,8 +176,8 @@
 			() => {}
 		);
 		void core.shortcuts().then(
-			(s) => (shortcutsOk = s.available),
-			() => (shortcutsOk = false)
+			(s) => (shortcutsOk = prefs.shortcutsOk = s.available),
+			() => (shortcutsOk = prefs.shortcutsOk = false)
 		);
 		void R.refresh();
 		void readUse();
@@ -173,6 +194,7 @@
 		window.addEventListener('focus', back);
 		return () => {
 			seeking++;
+			clearTimeout(marker);
 			window.removeEventListener('focus', back);
 			clearInterval(useTimer);
 		};
@@ -180,6 +202,7 @@
 </script>
 
 <div class="view view-in view-settings" class:narrow bind:clientWidth={width}>
+	<SettingsSearch />
 	{#if listShown}
 		<div class="set-side">
 			<h1 class="vh2 set-h1">Settings</h1>
@@ -215,9 +238,10 @@
 							<YourStash />
 						{:else if cat === 'general'}
 							<section class="set-card">
-								<p class="set-name" style="margin: 0 0 10px">How Stash runs</p>
+								<p class="set-name" id="how-l" style="margin: 0 0 10px">How Stash runs</p>
 								<HowStashRuns />
 							</section>
+							{#if !ui.local}<GeneralCommunity />{/if}
 						{:else if cat === 'phone'}
 							<YourPhone />
 						{:else if cat === 'sound'}
@@ -235,6 +259,7 @@
 						{:else if cat === 'appearance'}
 							<Appearance />
 						{:else}
+							<FromStash />
 							<div class="set-card">
 								<div class="set-row">
 									<span class="set-name">Version</span>

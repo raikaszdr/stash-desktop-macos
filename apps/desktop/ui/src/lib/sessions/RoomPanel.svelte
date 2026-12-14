@@ -67,7 +67,7 @@
 		<div class="ss-ended">
 			<span class="ss-eye">Session ended</span>
 			<p>{session.endedLine}</p>
-			<button type="button" class="btn" onclick={() => (session.dismiss(), goto('/sessions'))}>Find another session</button>
+			<button type="button" class="btn" onclick={() => (session.dismiss(), goto('/community?tab=sessions'))}>Find another session</button>
 		</div>
 	{:else if s}
 		<div class="ss-rhead">
@@ -78,7 +78,7 @@
 			<a class="ss-mini" href="/now" aria-label="Full screen" title="Full screen" style="padding: 0 8px"><Icon name="open_in_full" /></a>
 		</div>
 		<div style="display: grid; gap: 6px">
-			<a class="ss-rname" href="/sessions">{s.name}</a>
+			<a class="ss-rname" href="/community?tab=sessions">{s.name}</a>
 			{#if s.vibe}<p class="ss-vibe">“{s.vibe}”</p>{/if}
 			<span class="ss-booth" class:away={session.info?.presence === 'away'}><b style="color: {session.hostId ? personColor(session.hostId) : 'inherit'}">{session.hostName}</b>&nbsp;{session.info?.presence === 'away' ? 'stepped away' : 'is in the booth'}</span>
 		</div>
@@ -91,7 +91,7 @@
 		{#if track}
 			<div class="ss-song">
 				<div><b dir="auto">{track.t}</b><i dir="auto"><ArtistJump name={track.a} /></i></div>
-				<button type="button" class="ss-heart" aria-pressed={liked} aria-label={liked ? 'Saved to Liked songs' : 'Save to Liked songs'} onclick={heart}><Icon name={liked ? 'favorite' : 'favorite_border'} /></button>
+				<button type="button" class="ss-heart" aria-pressed={liked} aria-label={liked ? 'Saved to Liked songs' : 'Save to Liked songs'} onclick={heart}><Icon name={liked ? 'check_circle' : 'add_circle_outline'} /></button>
 			</div>
 			<div class="ss-pickline">
 				{#if track.by && track.by !== session.hostId}<span class="ss-pick"><span class="ss-pp" style="background: {personColor(track.by)}">{initialOf(session.nameOf(track.by))}</span>{track.by === session.me ? 'Your pick' : `${session.nameOf(track.by)}’s pick`}</span>{/if}
