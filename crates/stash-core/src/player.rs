@@ -1075,7 +1075,12 @@ impl Player {
     }
 
     pub fn start_with(library: &Path, output: &Output, settings: Settings) -> Result<Self> {
-        let engine = Arc::new(Engine::start(library, output, "v")?);
+        let mut engine = Engine::start(library, output, "v")?;
+        // While Tuning is available, its own tuner goes in the filter list while the pitch is not 1 (`audio::TUNER`).
+        if tuning_available() {
+            engine.keep_tuner();
+        }
+        let engine = Arc::new(engine);
         engine.mpv().observe("playlist-pos")?;
         // Every file's equalizer goes in as the engine opens it (hooks cannot be taken back: one for the player's life).
         engine.mpv().hook_add("on_preloaded", 0)?;
@@ -2083,6 +2088,9 @@ impl Player {
     /// Tuning: the A that songs are heard at, in Hz (`STANDARD_HZ` as recorded, 432 a little lower), within
     /// `MIN_HZ`..`MAX_HZ` (about two semitones either way) to a tenth. The speed stays where it is. Heard at once.
     /// While Tuning is not available (`tuning_available`) this does nothing: `pitch` is never written and stays 1.0.
+    /// Stash's own tuner (`audio::TUNER`) goes in or comes out at the next seam (the next song, a seek, the output
+    /// opened again), not in the middle of a song: tuned in mid-song, mpv's own tuner shifts the rest of that song;
+    /// back at 440 in mid-song, the rest of that song still passes through Stash's tuner, at a pitch of 1.
     pub fn set_tuning(&self, hz: f64) -> Result<()> {
         if !tuning_available() {
             return Ok(());
@@ -2160,10 +2168,16 @@ impl Player {
         let _ = self.ctx.engine.set_filters(Some(list));
     }
 
-    /// Tests only: the engine's filter list as it reads it back ("" for none).
+    /// Tests only: the engine's filter list as it reads it back ("" for none), without the tuner's entry.
     #[doc(hidden)]
     pub fn filters(&self) -> String {
         self.ctx.engine.filters()
+    }
+
+    /// Tests only: the engine's whole filter list as mpv holds it, the tuner's entry included ("" for none).
+    #[doc(hidden)]
+    pub fn whole_filters(&self) -> String {
+        self.ctx.engine.mpv().get("af").unwrap_or_default()
     }
 
     /// The queue from `offset` on.
