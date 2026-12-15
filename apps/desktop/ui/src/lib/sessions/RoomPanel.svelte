@@ -13,6 +13,7 @@
 	import Floats from './Floats.svelte';
 	import { session } from './session.svelte';
 	import { initialOf, personColor, type PhraseId } from './words';
+	import './sessions.css';
 
 	let tray = $state(false);
 	let posMs = $state(0);

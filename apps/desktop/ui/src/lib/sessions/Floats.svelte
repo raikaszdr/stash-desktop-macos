@@ -4,6 +4,7 @@
 <script lang="ts">
 	import { faceFrames } from './faces';
 	import type { Float } from './session.svelte';
+	import './sessions.css';
 
 	let { floats }: { floats: Float[] } = $props();
 	/** Big ones show their first frame, then their last, half-way up. */
