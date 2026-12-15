@@ -33,7 +33,7 @@
 	let name = $state('');
 	let nameEl = $state<HTMLInputElement>();
 
-	const menuOf = (q: (typeof s.queue)[number], i: number) => ({ item: q, extra: { queueIndex: i, queueLength: s.queueLength } });
+	const menuOf = (q: (typeof s.queue)[number], i: number) => ({ item: q, extra: { queueIndex: i, queueLength: s.queueLength, queuePlaying: s.index } });
 	/** A swiped row goes by its song's slot id, looked up now: the queue may have moved under the finger. */
 	function swiped(row: HTMLElement) {
 		const k = S.v.queue.findIndex((q) => q.qid === row.dataset.qid);
