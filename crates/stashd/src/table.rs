@@ -1,7 +1,8 @@
 //! The library as a table (`stash_core::table`): its routes, and the pass that reads each file's extra tags once.
 //!
-//! - `GET /api/table?sort=&down=&q=&genre=&here=&offset=&limit=`: a page of songs in the order asked, with how many
-//!   there are in all for that question, and how many files still wait to have their tags read.
+//! - `GET /api/table?sort=&down=&q=&genre=&here=&liked=&offset=&limit=`: a page of songs in the order asked, with how
+//!   many there are in all for that question, and how many files still wait to have their tags read. `liked=1`: only
+//!   the liked songs (Library › Liked as a table).
 //! - `GET /api/table/ids?...&offset=&limit=`: the ids from a place on, in the same order (what plays from a row).
 //! - `GET /api/genres?here=`: every genre with its count. `GET /api/decades?here=`: every decade with its count.
 //!   `GET /api/places`: the folders that hold the library's files, with how many songs sit in each.
@@ -160,7 +161,7 @@ pub(crate) fn route(state: &State, request: &mut Request, path: &str) -> Result<
         None => SortBy::Title,
         Some(s) => match SortBy::parse(&s) {
             Some(by) => by,
-            None => return Ok(Some(refuse(400, "sort is title, artist, album, genre, year, length, format, added or plays"))),
+            None => return Ok(Some(refuse(400, "sort is title, artist, album, genre, year, length, format, added, plays, played or liked"))),
         },
     };
     let down = param("down").as_deref() == Some("1");
@@ -170,6 +171,7 @@ pub(crate) fn route(state: &State, request: &mut Request, path: &str) -> Result<
         here,
         decade: param("decade").and_then(|d| d.parse().ok()),
         folder: param("folder").filter(|f| !f.trim().is_empty()),
+        liked: param("liked").as_deref() == Some("1"),
     };
     let offset = number("offset", 0);
     if path == "/api/table/ids" {

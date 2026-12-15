@@ -5560,3 +5560,121 @@ fn an_add_on_s_new_version_is_shown_and_taken_only_when_the_listener_says_so() {
     assert_eq!(status, 404);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Library › Artists in each of its orders, and the table's Last played and Liked orders with the liked songs only, over
+/// HTTP: every order the window asks for is taken, one it does not know is refused (400), as the table's always was.
+#[test]
+fn the_artists_and_the_table_take_each_order_and_refuse_others() {
+    use stash_core::table::{SortBy, TableAsk};
+    let dir = std::env::temp_dir().join(format!("stash-api-sorting-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("library.db");
+    let track = |title: &str, artist: &str, added_at: i64| stash_core::NewTrack {
+        title: title.into(),
+        artist: artist.into(),
+        album_artist: None,
+        album: Some(format!("{artist} LP")),
+        year: None,
+        disc_no: 1,
+        track_no: 1,
+        duration_ms: 200_000,
+        isrc: None,
+        origin: stash_core::Origin::File,
+        addon_id: None,
+        locator: dir.join(format!("{title}.flac")).to_string_lossy().into_owned(),
+        codec: Some("flac".into()),
+        sample_rate: Some(44_100),
+        bit_depth: Some(16),
+        added_at,
+        file_size: Some(1),
+        file_mtime: Some(1),
+    };
+    {
+        let mut library = Library::open(&db).unwrap();
+        library
+            .add_tracks([track("One", "beta", 10), track("Two", "Alpha", 30), track("Three", "Alpha", 20), track("Four", "Gamma", 40)])
+            .unwrap();
+        let id = |library: &Library, title: &str| {
+            library.table_at(&TableAsk::default(), SortBy::Title, false, 0, 10).unwrap().into_iter().find(|r| r.title == title).unwrap().id
+        };
+        let (one, two, four) = (id(&library, "One"), id(&library, "Two"), id(&library, "Four"));
+        library.record_play(one, 5_000).unwrap();
+        library.record_play(two, 1_000).unwrap();
+        library.record_play(two, 2_000).unwrap();
+        library.set_liked(one, true, 100).unwrap();
+        library.set_liked(four, true, 200).unwrap();
+    }
+    let core = Core::bind(Options {
+        db,
+        ui: None,
+        port: 0,
+        bench_out: None,
+        audio: None,
+        mpv: None,
+        play_counts_between_seconds: None,
+    })
+    .unwrap();
+    let base = format!("http://127.0.0.1:{}", core.port());
+    std::thread::spawn(move || core.run());
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let client = Client { agent, base };
+    let names = |path: &str| -> Vec<String> {
+        let (status, page) = client.get(path);
+        assert_eq!(status, 200, "{path}: {page}");
+        page["rows"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
+    };
+    let titles = |path: &str| -> Vec<String> {
+        let (status, page) = client.get(path);
+        assert_eq!(status, 200, "{path}: {page}");
+        page["rows"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap().to_string()).collect()
+    };
+
+    // No order asked: A to Z, as before. Each order by its name, here or not.
+    assert_eq!(names("/api/artists?offset=0&limit=50"), ["Alpha", "beta", "Gamma"]);
+    for (sort, wanted) in [
+        ("name", ["Alpha", "beta", "Gamma"]),
+        ("songs", ["Alpha", "beta", "Gamma"]),
+        ("plays", ["Alpha", "beta", "Gamma"]),
+        ("played", ["beta", "Alpha", "Gamma"]),
+        ("added", ["Gamma", "Alpha", "beta"]),
+    ] {
+        assert_eq!(names(&format!("/api/artists?offset=0&limit=50&sort={sort}")), wanted, "{sort}");
+        assert_eq!(names(&format!("/api/artists?offset=0&limit=50&sort={sort}&here=1")), wanted, "{sort}, here");
+        // A page after another: the rest, in the same order.
+        assert_eq!(names(&format!("/api/artists?offset=1&limit=50&sort={sort}")), wanted[1..], "{sort}, from the second");
+    }
+    for bad in ["bogus", "Name", ""] {
+        for here in ["", "&here=1"] {
+            let (status, said) = client.get(&format!("/api/artists?sort={bad}{here}"));
+            assert_eq!(status, 400, "sort={bad}{here}: {said}");
+        }
+    }
+
+    // The table takes each of its orders, either way.
+    for sort in ["title", "artist", "album", "genre", "year", "length", "format", "added", "plays", "played", "liked"] {
+        for down in [0, 1] {
+            let (status, page) = client.get(&format!("/api/table?sort={sort}&down={down}&offset=0&limit=10"));
+            assert_eq!((status, page["count"].as_u64()), (200, Some(4)), "{sort} {down}: {page}");
+        }
+    }
+    assert_eq!(client.get("/api/table?sort=bogus").0, 400);
+    assert_eq!(client.get("/api/table/ids?sort=lastplayed").0, 400);
+    // Last played: the newest first, never played last.
+    assert_eq!(titles("/api/table?sort=played&down=1&offset=0&limit=10"), ["One", "Two", "Three", "Four"]);
+    let (_, page) = client.get("/api/table?sort=played&down=1&offset=0&limit=1");
+    assert_eq!((page["rows"][0]["plays"].as_u64(), page["rows"][0]["last_played_ms"].as_i64()), (Some(1), Some(5_000)), "{page}");
+    // The liked songs: the newest like first, with their plays and when each was liked.
+    let (_, liked) = client.get("/api/table?sort=liked&down=1&liked=1&offset=0&limit=10");
+    assert_eq!(liked["count"], 2, "{liked}");
+    assert_eq!(titles("/api/table?sort=liked&down=1&liked=1&offset=0&limit=10"), ["Four", "One"]);
+    assert_eq!(liked["rows"][1]["liked_at_ms"], 100);
+    assert_eq!(titles("/api/table?sort=plays&down=1&liked=1&offset=0&limit=10"), ["One", "Four"]);
+    let (_, ids) = client.get("/api/table/ids?sort=plays&down=1&liked=1&offset=0&limit=10");
+    assert_eq!(ids["ids"].as_array().map(|a| a.len()), Some(2), "{ids}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
