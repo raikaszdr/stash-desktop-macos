@@ -1677,7 +1677,9 @@ impl Player {
         }
     }
 
-    /// Moves the track at place `from` to place `to`. The playing track goes on playing wherever it ends up.
+    /// Moves the track at place `from` to place `to`. The playing track goes on playing wherever it ends up. While
+    /// shuffled, the order shuffle off goes back to takes the move too: the track goes right after the one now before
+    /// it (moved to the top, before the one now after it), so turning shuffle off keeps it where it was put.
     pub fn move_item(&self, from: usize, to: usize) -> bool {
         let start = {
             let mut shared = self.ctx.shared.lock().unwrap();
@@ -1687,6 +1689,20 @@ impl Player {
             let current = shared.index().or(shared.starting);
             let item = shared.queue.remove(from);
             shared.queue.insert(to, item);
+            let moved = shared.queue[to].qid;
+            let before = to.checked_sub(1).map(|place| shared.queue[place].qid);
+            let after = shared.queue.get(to + 1).map(|t| t.qid);
+            if let Some(original) = shared.original.as_mut()
+                && let Some(was) = original.iter().position(|qid| *qid == moved)
+            {
+                original.remove(was);
+                let place_of = |qid: u64| original.iter().position(|q| *q == qid);
+                let at = match before {
+                    Some(qid) => place_of(qid).map(|place| place + 1),
+                    None => after.and_then(place_of),
+                };
+                original.insert(at.unwrap_or(was), moved);
+            }
             let now = current.map(|c| {
                 if c == from {
                     to

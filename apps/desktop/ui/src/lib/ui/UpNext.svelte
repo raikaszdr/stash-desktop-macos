@@ -1,5 +1,6 @@
 <!-- Up next: where the queue plays from and how far along it is, the song playing, then what follows. Click a row to jump to it;
-     "more", a right-click or a long press for the song menu (the same as every song row); drag the handle to reorder (not while shuffle is on: the order is the shuffle's); on a touch
+     "more", a right-click or a long press for the song menu (the same as every song row); drag the handle (always shown, faintly)
+     to reorder, shuffled too (a song moved while shuffled stays after the one it was put after when shuffle goes off); on a touch
      screen, swipe a row past half its width to remove it. "Save as playlist" keeps the whole queue. A station growing the
      queue (a radio, or autoplay) has one line above its songs still to come: what it is like, who chose them, and Stop.
      The core's queue can be the whole library, so the window holds the song playing and the next couple of hundred (`S.v.queue`,
@@ -93,7 +94,7 @@
 		<p class="caps">Next up{#if s.shuffle}<span class="q-hint"> · shuffled</span>{/if}</p>
 		<div
 			class="q-list"
-			use:reorder={{ row: '.q-next', handle: '.rd-h', disabled: s.shuffle, onmove: (a, b) => player.move(s.index + 1 + a, s.index + 1 + b) }}
+			use:reorder={{ row: '.q-next', handle: '.rd-h', onmove: (a, b) => player.move(s.index + 1 + a, s.index + 1 + b) }}
 			use:swipe={{ row: '.q-next', ignore: '.rd-h, .q-x, .more', onremove: swiped }}
 		>
 		{#each upcoming as { q, i } (q.qid)}
@@ -101,8 +102,8 @@
 			{#if line && q.qid === lineAt}
 				<p class="caps q-station" title={line.tip ?? undefined}>{line.lead}{#if line.lastfm}{' '}<button type="button" class="q-lnk" onclick={() => void player.openLastfm()} title="Open on Last.fm">Last.fm</button>{/if}{' · '}<button type="button" class="q-lnk" onclick={stopStation}>Stop</button></p>
 			{/if}
-			<div class="q-row q-next" class:has-rd={!s.shuffle} class:away data-qid={q.qid} use:songMenu={menuOf(q, i)} role="presentation" title={away ? 'Not on this computer: Stash is offline, and passes it over' : undefined}>
-				{#if !s.shuffle}<button type="button" class="rd-h" aria-label="Reorder {q.title}" title="Drag to reorder, or press Arrow Up or Down" aria-keyshortcuts="ArrowUp ArrowDown"><Icon name="drag_indicator" /></button>{/if}
+			<div class="q-row q-next has-rd" class:away data-qid={q.qid} use:songMenu={menuOf(q, i)} role="presentation" title={away ? 'Not on this computer: Stash is offline, and passes it over' : undefined}>
+				<button type="button" class="rd-h" aria-label="Reorder {q.title}" title="Drag to reorder, or press Arrow Up or Down" aria-keyshortcuts="ArrowUp ArrowDown"><Icon name="drag_indicator" /></button>
 				<button type="button" class="q-main" onclick={() => (away ? ui.toast('Not on this computer, and Stash is offline') : player.jumpTo(i))} aria-label="Play {q.title} by {q.artist}{away ? ' (not on this computer)' : ''}">
 					<Cover artwork={q.artwork} seed={q.title} min={88} class="cv" />
 					<span class="tr-t"><b dir="auto">{q.title}</b><i dir="auto">{q.artist}</i></span>
