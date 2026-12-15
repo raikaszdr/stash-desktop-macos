@@ -180,32 +180,33 @@ fn with_the_switch_on_a_tuning_sets_the_pitch_as_before() {
                 .as_ref()
                 .is_some_and(|g| g.converted && !g.equalized)
     });
-    // Stopped and played again at 440, the output opens again: the song reaches it untouched.
-    player.stop().unwrap();
-    until(&player, "stopped", |s| s.status == "idle");
-    player.play(vec![item(2, &song)]).unwrap();
-    let untouched = until(&player, "the next song untouched", |s| {
-        s.status == "playing"
-            && s.track.as_ref().and_then(|t| t.id) == Some(2)
-            && s.position_ms > 300
-            && s.signal.as_ref().is_some_and(|g| {
-                g.output.format.is_some()
-                    && !g.converted
-                    && !g.equalized
-                    && !g.scaled
-                    && !g.resampled
-            })
-    });
+    // A stop and a new song do not open it again (measured); the output opened again (here: chosen again, which an
+    // output change does; in exclusive mode every pause and play does it too) takes the song untouched.
+    player.set_device("auto").unwrap();
+    let untouched = until(
+        &player,
+        "the song untouched once the output opened again",
+        |s| {
+            s.status == "playing"
+                && s.signal.as_ref().is_some_and(|g| {
+                    g.output.format.is_some()
+                        && !g.converted
+                        && !g.equalized
+                        && !g.scaled
+                        && !g.resampled
+                })
+        },
+    );
     assert_eq!(untouched.speed, 1.0);
-    no_tuner(&player, "", "the next song at 440");
+    no_tuner(&player, "", "the output opened again at 440");
     // At 432 in mid-song: the list is left alone (mpv's own tuner shifts the rest of the song); the next song opens
     // with the tuner in.
     player.set_tuning(432.0).unwrap();
     no_tuner(&player, "", "tuned in mid-song");
-    player.play(vec![item(3, &song)]).unwrap();
+    player.play(vec![item(2, &song)]).unwrap();
     until(&player, "the next song playing", |s| {
         s.status == "playing"
-            && s.track.as_ref().and_then(|t| t.id) == Some(3)
+            && s.track.as_ref().and_then(|t| t.id) == Some(2)
             && s.position_ms > 300
     });
     tuner_in_front(&player, "", "the next song");
