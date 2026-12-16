@@ -1,28 +1,91 @@
-//! The equalizer: a correction from a file made for the listener's headphones or speakers (Equalizer APO's text, as
-//! autoeq.app and Room EQ Wizard write it), and Bass and Treble, each Less, As is or More. Each output keeps its own,
-//! in the book.
+//! The equalizer (stash-eq, version 2 of the shared spec): ten graphic bands whose sliders are what is heard, Bass and
+//! Treble from −6 to +6 dB, and a correction from a file made for the listener's headphones or speakers (Equalizer
+//! APO's text, as autoeq.app and Room EQ Wizard write it). Each output keeps its own, in the book, and the looks the
+//! listener saves are kept there for every output.
 //!
 //! Off, or nothing set, means no filter at all, so the music reaches the output as it was made. On, the engine's
 //! filter list holds two entries: `@frames`, which hands the music on in frames of 256 samples and is never taken out
-//! mid-song, and `@eq`: a preamp that glides, the correction's filters, the Bass and Treble shelves, and float out.
-//! The preamp leaves room for the boosts, so nothing clips on the way.
+//! mid-song, and `@eq`: a preamp that glides, the ten bands' filters, the Bass and Treble shelves, the correction's
+//! filters, a safety for the rare peak that still goes over, and float out. The preamp leaves room for the boosts, so
+//! nothing clips on the way.
 //!
 //! A change while a song plays glides in through the filters' own commands, in an order that never outruns that room;
 //! another correction goes through flat, where the entry can be swapped without a sound. Everything here is worked out
 //! on paper: the player carries the steps out.
 
 use std::collections::BTreeMap;
-use std::f64::consts::{LN_2, PI};
+use std::f64::consts::{LN_2, PI, SQRT_2};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{Error, Result};
 
-/// Bass: a low shelf at this many Hz, with this Q, raised (More) or lowered (Less) by this many dB. Tune by ear
-/// before release.
-pub const BASS: (f64, f64, f64) = (105.0, 0.71, 4.0);
+/// Bass: a low shelf at this many Hz with this Q, from −`TONE_MOST` to +`TONE_MOST` dB.
+pub const BASS: (f64, f64) = (105.0, 0.71);
 /// Treble: a high shelf, the same way.
-pub const TREBLE: (f64, f64, f64) = (6000.0, 0.71, 3.0);
+pub const TREBLE: (f64, f64) = (6000.0, 0.71);
+/// How far Bass and Treble go either way, in dB.
+pub const TONE_MOST: f64 = 6.0;
+/// What version 1's Less and More were, in dB (Bass, then Treble): a version 1 book is read with these, so the sound
+/// is the same as before.
+pub const V1_TONE_DB: (f64, f64) = (4.0, 3.0);
+/// The ten graphic bands' frequencies, in Hz (ISO octaves from 31.25 Hz).
+pub const GRAPHIC_HZ: [f64; 10] = [
+    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16_000.0,
+];
+/// The graphic bands' Q: an octave wide, as the bands are an octave apart.
+pub const GRAPHIC_Q: f64 = SQRT_2;
+/// How far a band's slider goes either way, in dB.
+pub const BAND_MOST: f64 = 12.0;
+/// The step of every slider, the bands' and Bass's and Treble's, in dB.
+pub const STEP_DB: f64 = 0.5;
+/// How far a band's own filter may go once its gain is solved, in dB.
+pub const SOLVED_MOST: f64 = 18.0;
+/// The rounds of the solve, and the rate it is worked out at (the same gains are played at every rate).
+pub const SOLVE_ROUNDS: usize = 8;
+pub const SOLVE_RATE: f64 = 48_000.0;
+/// The most looks the listener can save, and the longest name one can have, in characters.
+pub const MOST_LOOKS: usize = 12;
+pub const LOOK_NAME_MOST: usize = 24;
+/// The looks Stash comes with: their ids (kept, never shown), their names, and their ten bands in dB.
+pub const BUILT_IN: [(&str, &str, [f64; 10]); 6] = [
+    ("flat", "Flat", [0.0; 10]),
+    (
+        "bass",
+        "Bass",
+        [4.5, 4.5, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    ),
+    (
+        "warm",
+        "Warm",
+        [2.0, 2.0, 2.0, 1.5, 0.5, 0.0, -0.5, -1.0, -1.5, -2.0],
+    ),
+    (
+        "bright",
+        "Bright",
+        [-0.5, -0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.5],
+    ),
+    (
+        "vocal",
+        "Vocal",
+        [-2.0, -2.0, -1.5, -0.5, 1.0, 2.5, 3.0, 2.0, 0.5, 0.0],
+    ),
+    (
+        "quiet",
+        "Quiet listening",
+        [4.0, 3.5, 2.0, 0.5, 0.0, 0.0, 0.0, 1.0, 2.0, 2.5],
+    ),
+];
+/// The safety after every filter: FFmpeg's `acompressor` as a peak catcher with no delay. Below −0.3 dBFS
+/// (threshold 0.966051) its gain is exactly 1 (a hard knee, knee 1), so it does nothing there; above, it holds the
+/// peak down 20 to 1 from the very sample that goes over (attack 0.01 ms is instant at every rate), lets go over about
+/// 12 ms (release 50), and adds no gain of its own (makeup 1). Cuts alone leave no room, and a cut can still lift a
+/// very loud peak a little above full scale (the phases move): this catches it. It is in the entry, so it is in the
+/// path only while the equalizer changes something.
+pub const SAFETY: &str = "acompressor@safety=level_in=1:threshold=0.966051:ratio=20:attack=0.01:release=50:makeup=1:knee=1:link=maximum:detection=peak:mix=1";
+/// Where the safety starts to act, in dBFS.
+pub const SAFETY_DBFS: f64 = -0.3;
 /// The room kept above the curve's highest point, in dB (experiment X11 sets it).
 pub const MARGIN_DB: f64 = 1.0;
 /// The most filters a correction holds.
@@ -49,8 +112,10 @@ const RATES: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
 const NYQUIST_SHARE: f64 = 0.49;
 /// How fast the preamp glides, in linear gain per second (1024/rate for each frame of 256 samples).
 const GLIDE_PER_SECOND: f64 = 4.0;
-/// The format of the book as kept.
-const BOOK_VERSION: u32 = 1;
+/// The decimals a filter's width and gain are written to mpv with (the frequency has three).
+const DECIMALS: usize = 9;
+/// The format of the book as kept: 2 since the ten bands (1 had Bass and Treble as Less, As is or More).
+pub const BOOK_VERSION: u32 = 2;
 
 const TOO_BIG: &str = "That file is too big to be an equalizer file";
 const GRAPHIC: &str = "This file is a graphic EQ (GraphicEQ). Stash reads the parametric kind: on autoeq.app, download it for Equalizer APO as ParametricEQ.";
@@ -233,41 +298,150 @@ pub struct Correction {
     pub passed_over: usize,
 }
 
-/// A tone choice: Less, As is or More.
-#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Tilt {
-    Less,
-    #[default]
-    AsIs,
-    More,
+/// A look: a name for ten band values. Stash's own (`BUILT_IN`) and the ones the listener saves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Look {
+    pub id: String,
+    pub name: String,
+    pub bands: [f64; 10],
 }
 
-impl Tilt {
-    /// "more bass", "less treble"; nothing for As is.
-    fn words(self, what: &str) -> Option<String> {
-        match self {
-            Tilt::Less => Some(format!("less {what}")),
-            Tilt::AsIs => None,
-            Tilt::More => Some(format!("more {what}")),
+/// Stash's own looks, in the order they are shown.
+pub fn built_in() -> Vec<Look> {
+    BUILT_IN
+        .iter()
+        .map(|(id, name, bands)| Look {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            bands: *bands,
+        })
+        .collect()
+}
+
+/// `x` on a slider: to the nearest step of 0.5 dB (a tie away from zero), within ±`most`, and never −0. None when it
+/// is not a number.
+pub fn stepped(x: f64, most: f64) -> Option<f64> {
+    x.is_finite()
+        .then(|| ((x * 2.0).round() / 2.0).clamp(-most, most) + 0.0)
+}
+
+/// The filters' gains for the ten sliders, so that what is heard at each band's frequency is its slider's value: the
+/// bands overlap, so each one's gain is what its slider says, less what its neighbours add there. Worked out at
+/// 48 kHz in `SOLVE_ROUNDS` rounds, each from the same curve: R[j] is the ten peaks' curve at band j's frequency, and
+/// g[j] becomes g[j] + t[j] − R[j]. Then each gain is held within ±`SOLVED_MOST`. All zero gives all zero, exactly.
+pub fn solve(targets: &[f64; 10]) -> [f64; 10] {
+    let mut gains = *targets;
+    for _ in 0..SOLVE_ROUNDS {
+        let filters: Vec<Biquad> = graphic_bands(&gains)
+            .iter()
+            .map(|b| b.biquad(SOLVE_RATE))
+            .collect();
+        let heard: Vec<f64> = GRAPHIC_HZ
+            .iter()
+            .map(|&hz| filters.iter().map(|f| f.db_at(hz, SOLVE_RATE)).sum::<f64>())
+            .collect();
+        for j in 0..10 {
+            gains[j] = gains[j] + targets[j] - heard[j];
         }
     }
+    gains.map(|g| g.clamp(-SOLVED_MOST, SOLVED_MOST))
 }
 
-/// One output's equalizer: the switch, Bass and Treble, and the correction.
+/// The ten graphic peaks at these gains.
+pub fn graphic_bands(gains: &[f64; 10]) -> [Band; 10] {
+    std::array::from_fn(|j| Band {
+        kind: Kind::Peak,
+        hz: GRAPHIC_HZ[j],
+        width: Width::Q(GRAPHIC_Q),
+        db: gains[j],
+    })
+}
+
+/// "+2", "−0.5", "0": a value in dB as the sliders show it, one decimal where needed.
+pub fn db_words(db: f64) -> String {
+    let tenths = (db * 10.0).round() / 10.0 + 0.0;
+    if tenths == 0.0 {
+        return "0".to_string();
+    }
+    let size = tenths.abs();
+    let text = if size.fract() == 0.0 {
+        format!("{size:.0}")
+    } else {
+        format!("{size:.1}")
+    };
+    format!("{}{text}", if tenths > 0.0 { "+" } else { "−" })
+}
+
+/// One output's equalizer: the switch, the ten bands (the sliders' values), Bass and Treble in dB, the look chosen
+/// last (kept so that of two looks with the same bands the one chosen is shown), and the correction.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Eq {
     pub on: bool,
-    pub bass: Tilt,
-    pub treble: Tilt,
+    pub bands: [f64; 10],
+    pub bass: f64,
+    pub treble: f64,
+    pub look: Option<String>,
     pub correction: Option<Correction>,
 }
 
 impl Eq {
-    /// True when the equalizer changes nothing: it is off, or there is no correction and Bass and Treble are As is.
+    /// True when something is set: a band, Bass or Treble away from 0, or a correction.
+    pub fn is_set(&self) -> bool {
+        self.correction.is_some()
+            || self.bass != 0.0
+            || self.treble != 0.0
+            || self.bands.iter().any(|b| *b != 0.0)
+    }
+
+    /// True when the equalizer changes nothing: it is off, or nothing is set.
     pub fn is_flat(&self) -> bool {
-        !self.on
-            || (self.correction.is_none() && self.bass == Tilt::AsIs && self.treble == Tilt::AsIs)
+        !self.on || !self.is_set()
+    }
+
+    /// The look the bands are: the one chosen last while its bands still are these, else the first of Stash's own and
+    /// then of `saved` with exactly these bands; none when the bands were moved off every look (a curve of the
+    /// listener's own).
+    pub fn look_of(&self, saved: &[Look]) -> Option<String> {
+        let looks: Vec<Look> = built_in()
+            .into_iter()
+            .chain(saved.iter().cloned())
+            .collect();
+        let chosen = self
+            .look
+            .as_ref()
+            .and_then(|id| looks.iter().find(|l| &l.id == id))
+            .filter(|l| l.bands == self.bands);
+        chosen
+            .or_else(|| looks.iter().find(|l| l.bands == self.bands))
+            .map(|l| l.id.clone())
+    }
+
+    /// The compare level L, in dB: how loud the curve as played is for music with as much in each octave as in the
+    /// next. The curve C(f) (every filter played at 48 kHz, less the room) is taken on the 1/12-octave grid from 20 Hz
+    /// (`compare_grid`), and L = 10·log10 of the mean of 10^(C/10); never above 0. Held to compare, the filters go
+    /// flat and the preamp goes to L, so the song without the equalizer is as loud as with it. 0 when flat.
+    pub fn compare_db(&self) -> f64 {
+        if self.is_flat() {
+            return 0.0;
+        }
+        let room = self.room_db();
+        // The chain at 48 kHz (48 kHz is one of the room's rates, so its room is `room_db`).
+        let filters: Vec<Biquad> = self
+            .slots()
+            .iter()
+            .filter(|s| holds(SOLVE_RATE, s.band.hz))
+            .map(|s| s.band.biquad(SOLVE_RATE))
+            .collect();
+        let grid = compare_grid();
+        let power = grid
+            .iter()
+            .map(|&hz| {
+                let c = filters.iter().map(|f| f.db_at(hz, SOLVE_RATE)).sum::<f64>() - room;
+                10f64.powf(c / 10.0)
+            })
+            .sum::<f64>()
+            / grid.len() as f64;
+        (10.0 * power.log10()).min(0.0)
     }
 
     /// The highest point of the whole curve, in dB (see `peak_of`); 0 when flat.
@@ -311,30 +485,87 @@ impl Eq {
         }
     }
 
-    /// The equalizer in a few words, for the badge: "Sennheiser HD 650, more bass". None when flat.
-    pub fn describe(&self) -> Option<String> {
+    /// The equalizer in a few words, for the badge: "Warm, bass +2, Sennheiser HD 650" (the look, or "your curve" for
+    /// bands of the listener's own; Bass and Treble when not 0; the correction). None when flat.
+    pub fn describe(&self, saved: &[Look]) -> Option<String> {
         if self.is_flat() {
             return None;
         }
-        let words: Vec<String> = self
-            .correction
-            .iter()
-            .map(|c| c.name.clone())
-            .chain(self.bass.words("bass"))
-            .chain(self.treble.words("treble"))
-            .collect();
+        let mut words = Vec::new();
+        if self.bands.iter().any(|b| *b != 0.0) {
+            let looks: Vec<Look> = built_in()
+                .into_iter()
+                .chain(saved.iter().cloned())
+                .collect();
+            words.push(
+                self.look_of(saved)
+                    .and_then(|id| looks.into_iter().find(|l| l.id == id))
+                    .map_or_else(|| "your curve".to_string(), |l| l.name),
+            );
+        }
+        for (name, db) in [("bass", self.bass), ("treble", self.treble)] {
+            if db != 0.0 {
+                words.push(format!("{name} {}", db_words(db)));
+            }
+        }
+        words.extend(self.correction.iter().map(|c| c.name.clone()));
         Some(words.join(", "))
     }
 
-    /// Every filter the equalizer plays, named: the correction's in file order ("c0", "c1", …), then "bass" and
-    /// "treble" (at 0 dB when As is).
-    fn slots(&self) -> Vec<Slot> {
-        let correction = self.correction.iter().flat_map(|c| &c.bands);
-        let mut slots: Vec<Slot> = correction
+    /// Everything set, switched on or not, as an Equalizer APO file: the room as the preamp, then every filter that
+    /// changes something, in the order Stash plays them (the ten bands at their solved gains, Bass, Treble, the
+    /// correction). Stash and Equalizer APO read it back as the same curve.
+    pub fn apo_text(&self) -> String {
+        let on = Eq {
+            on: true,
+            ..self.clone()
+        };
+        let mut lines = vec![
+            "# Stash equalizer".to_string(),
+            format!("Preamp: {} dB", apo_number(-on.room_db())),
+        ];
+        let filters = on.slots().into_iter().filter(|s| s.band.db != 0.0);
+        for (n, slot) in filters.enumerate() {
+            let band = slot.band;
+            let hz = apo_number(band.hz);
+            // A frequency with three decimals is read in thousands ("105.000" is 105 kHz): one more keeps it in Hz.
+            let hz = match hz.split_once('.') {
+                Some((_, decimals)) if decimals.len() == 3 => format!("{hz}0"),
+                _ => hz,
+            };
+            let gain = apo_number(band.db);
+            let kind = match band.kind {
+                Kind::Peak => "PK",
+                Kind::LowShelf => "LSC",
+                Kind::HighShelf => "HSC",
+            };
+            let line = match band.width {
+                Width::Q(q) => format!("{kind} Fc {hz} Hz Gain {gain} dB Q {}", apo_number(q)),
+                Width::Octaves(o) => {
+                    format!("{kind} Fc {hz} Hz Gain {gain} dB BW Oct {}", apo_number(o))
+                }
+                Width::Slope(s) => {
+                    format!(
+                        "{kind} {} dB Fc {hz} Hz Gain {gain} dB",
+                        apo_number(s * 12.0)
+                    )
+                }
+            };
+            lines.push(format!("Filter {}: ON {line}", n + 1));
+        }
+        lines.join("\r\n") + "\r\n"
+    }
+
+    /// Every filter the equalizer plays, in the order it plays them: the ten bands at their solved gains ("g0" to
+    /// "g9"), "bass" and "treble" (at 0 dB when not set), then the correction's in file order ("c0", "c1", …).
+    pub fn slots(&self) -> Vec<Slot> {
+        let gains = solve(&self.bands);
+        let mut slots: Vec<Slot> = graphic_bands(&gains)
+            .into_iter()
             .enumerate()
-            .map(|(i, band)| Slot {
-                id: format!("c{i}"),
-                band: *band,
+            .map(|(j, band)| Slot {
+                id: format!("g{j}"),
+                band,
             })
             .collect();
         slots.push(Slot {
@@ -345,23 +576,31 @@ impl Eq {
             id: "treble".to_string(),
             band: tone(Kind::HighShelf, TREBLE, self.treble),
         });
+        let correction = self.correction.iter().flat_map(|c| &c.bands);
+        slots.extend(correction.enumerate().map(|(i, band)| Slot {
+            id: format!("c{i}"),
+            band: *band,
+        }));
         slots
     }
 }
 
-/// Bass or Treble as a shelf: its frequency and Q, and its dB for the listener's choice.
-fn tone(kind: Kind, (hz, q, more): (f64, f64, f64), tilt: Tilt) -> Band {
-    let db = match tilt {
-        Tilt::Less => -more,
-        Tilt::AsIs => 0.0,
-        Tilt::More => more,
-    };
+/// Bass or Treble as a shelf of `db` dB at its frequency and Q.
+pub fn tone(kind: Kind, (hz, q): (f64, f64), db: f64) -> Band {
     Band {
         kind,
         hz,
         width: Width::Q(q),
         db,
     }
+}
+
+/// The grid the compare level is the mean over (and the vectors' curves are on): 20·2^(k/12) Hz for k = 0 to 119,
+/// 1/12 octave apart from 20 Hz to 19.3 kHz.
+pub fn compare_grid() -> Vec<f64> {
+    (0..120)
+        .map(|k| 20.0 * 2f64.powf(f64::from(k) / 12.0))
+        .collect()
 }
 
 /// The highest point, in dB, of all these filters together, at each of `RATES`, the largest taken (see `peak_at`).
@@ -505,7 +744,8 @@ impl Slot {
         format!("{filter}@{}", self.id)
     }
 
-    /// The filter as the graph writes it, in 64-bit floats.
+    /// The filter as the graph writes it, in 64-bit floats. The width and the gain have nine decimals, so a solved
+    /// gain and the bands' Q of √2 play as worked out (to 1e-9), and the room worked out for them holds.
     fn filter(&self) -> String {
         let (t, w) = match self.band.width {
             Width::Q(q) => ("q", q),
@@ -516,8 +756,8 @@ impl Slot {
             "{}=f={}:t={t}:w={}:g={}:r=f64",
             self.target(),
             fixed(self.band.hz, 3),
-            fixed(w, 4),
-            fixed(self.band.db, 3)
+            fixed(w, DECIMALS),
+            fixed(self.band.db, DECIMALS)
         )
     }
 }
@@ -532,8 +772,8 @@ pub struct Chain {
 
 impl Chain {
     /// The chain for `eq` in a file of `rate` Hz; None when flat. A filter at or above 0.49 of the rate is left out
-    /// (an unknown rate leaves none out); Bass and Treble are always there, at 0 dB when As is, unless the rate is too
-    /// low to hold them.
+    /// (an unknown rate leaves none out); the ten bands, Bass and Treble are always there, at 0 dB when not set, unless
+    /// the rate is too low to hold them.
     pub fn plan(eq: &Eq, rate: Option<u32>) -> Option<Chain> {
         if eq.is_flat() {
             return None;
@@ -546,6 +786,17 @@ impl Chain {
         Some(Chain {
             gain: 10f64.powf(-eq.room_for(rate) / 20.0),
             slots,
+        })
+    }
+
+    /// The chain while the listener holds to compare: the same filters, every one at 0 dB, and the preamp at the
+    /// compare level (`Eq::compare_db`), so the song without the equalizer is as loud as with it. It has the plan's
+    /// shape, so it is reached and left by commands alone. None when flat.
+    pub fn compare(eq: &Eq, rate: Option<u32>) -> Option<Chain> {
+        let plan = Chain::plan(eq, rate)?;
+        Some(Chain {
+            gain: 10f64.powf(eq.compare_db() / 20.0),
+            ..plan.flat()
         })
     }
 
@@ -574,7 +825,8 @@ impl Chain {
             })
     }
 
-    /// The `@eq` entry: the gliding preamp, the filters, and float out, in mpv's length quoting ("%<bytes>%").
+    /// The `@eq` entry: the gliding preamp, the filters, the safety (`SAFETY`) and float out, in mpv's length quoting
+    /// ("%<bytes>%").
     pub fn entry(&self) -> String {
         let mut graph = format!(
             "volume@pre=volume='{}':eval=frame:precision=double",
@@ -584,6 +836,8 @@ impl Chain {
             graph.push(',');
             graph.push_str(&slot.filter());
         }
+        graph.push(',');
+        graph.push_str(SAFETY);
         graph.push_str(",aformat@out=sample_fmts=fltp");
         format!("@eq:lavfi=%{}%{graph}", graph.len())
     }
@@ -712,7 +966,7 @@ fn filter_changes<'a>(a: &'a Chain, b: &'a Chain) -> Vec<(&'a Slot, &'a Slot)> {
         .slots
         .iter()
         .zip(&b.slots)
-        .filter(|(x, y)| fixed(x.band.db, 3) != fixed(y.band.db, 3))
+        .filter(|(x, y)| fixed(x.band.db, DECIMALS) != fixed(y.band.db, DECIMALS))
         .collect();
     let falling = changed.iter().filter(|(x, y)| y.band.db < x.band.db);
     let rising = changed.iter().filter(|(x, y)| y.band.db > x.band.db);
@@ -730,7 +984,7 @@ fn preamp_to(gain: f64) -> Cmd {
 fn gain_to(slot: &Slot) -> Cmd {
     Cmd {
         command: "g",
-        argument: fixed(slot.band.db, 3),
+        argument: fixed(slot.band.db, DECIMALS),
         target: slot.target(),
     }
 }
@@ -741,11 +995,13 @@ fn glide_seconds(from: f64, to: f64) -> f64 {
 }
 
 /// The equalizer of each output, under the engine's own name for it ("wasapi/{endpoint id}", or "auto" where the
-/// engine names none), and the output opened last: the guess at start, until the engine says which it opened.
+/// engine names none), the output opened last (the guess at start, until the engine says which it opened), and the
+/// looks the listener saved, which every output offers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Book {
     pub v: u32,
     pub last: Option<String>,
+    pub looks: Vec<Look>,
     pub outputs: BTreeMap<String, Kept>,
 }
 
@@ -754,6 +1010,7 @@ impl Default for Book {
         Book {
             v: BOOK_VERSION,
             last: None,
+            looks: Vec::new(),
             outputs: BTreeMap::new(),
         }
     }
@@ -771,27 +1028,27 @@ pub struct Kept {
     unread: Option<StoredCorrection>,
 }
 
-/// The book as kept: `{"v":1,"last":…,"outputs":{name:{…}}}`.
+/// The book as kept: `{"v":2,"last":…,"looks":[{id,name,bands}],"outputs":{name:{…}}}`. Version 1 had no looks.
 #[derive(Serialize, Deserialize)]
 struct Stored<T> {
     #[serde(default)]
     v: u32,
     last: Option<String>,
+    #[serde(default)]
+    looks: Vec<Value>,
     outputs: BTreeMap<String, T>,
 }
 
-/// One output as kept: the correction by its name, its file's name and its whole text, never its filters.
-#[derive(Serialize, Deserialize)]
+/// One output as kept (version 2): the switch, the ten bands, Bass and Treble in dB, the look chosen last, and the
+/// correction by its name, its file's name and its whole text, never its filters.
+#[derive(Serialize)]
 struct StoredOutput {
-    #[serde(default)]
     description: String,
-    #[serde(default)]
     on: bool,
-    #[serde(default)]
-    bass: Tilt,
-    #[serde(default)]
-    treble: Tilt,
-    #[serde(default)]
+    bands: [f64; 10],
+    bass: f64,
+    treble: f64,
+    look: Option<String>,
     correction: Option<StoredCorrection>,
 }
 
@@ -802,29 +1059,93 @@ struct StoredCorrection {
     source: String,
 }
 
+/// A tone as kept: a number of dB (version 2), or version 1's "less", "as-is" or "more", which were `v1_db` dB down, 0
+/// and `v1_db` dB up. Anything else is 0.
+fn tone_kept(value: Option<&Value>, v1_db: f64) -> f64 {
+    match value {
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .and_then(|db| stepped(db, TONE_MOST))
+            .unwrap_or(0.0),
+        Some(Value::String(word)) => match word.as_str() {
+            "less" => -v1_db,
+            "more" => v1_db,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// Ten band values as kept, each on its slider's steps; None unless it is a list of ten numbers.
+fn bands_kept(value: Option<&Value>) -> Option<[f64; 10]> {
+    let list = value?.as_array()?;
+    if list.len() != 10 {
+        return None;
+    }
+    let mut bands = [0.0; 10];
+    for (band, item) in bands.iter_mut().zip(list) {
+        *band = stepped(item.as_f64()?, BAND_MOST)?;
+    }
+    Some(bands)
+}
+
+/// A look's name as the listener gives it: trimmed, 1 to `LOOK_NAME_MOST` characters; or why not.
+pub fn look_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return refused("Give the look a name");
+    }
+    if name.chars().count() > LOOK_NAME_MOST {
+        return refused(format!(
+            "A look's name has at most {LOOK_NAME_MOST} characters"
+        ));
+    }
+    Ok(name.to_string())
+}
+
 impl Book {
-    /// The book as kept. It never fails: a text that cannot be read is an empty book, an output that cannot be read is
-    /// left out, and a correction whose text no longer reads turns that output off, its `trouble` saying why.
+    /// The book as kept, version 2 or version 1 (moved to version 2 on the way: Less and More become their exact dB,
+    /// so the sound is the same, the bands are flat and the look is Flat). It never fails: a text that cannot be read
+    /// is an empty book, an output or a look that cannot be read is left out, and a correction whose text no longer
+    /// reads turns that output off, its `trouble` saying why.
     pub fn from_json(text: &str) -> Book {
-        let Ok(stored) = serde_json::from_str::<Stored<serde_json::Value>>(text) else {
+        let Ok(stored) = serde_json::from_str::<Stored<Value>>(text) else {
             return Book::default();
         };
         let outputs = stored
             .outputs
             .into_iter()
-            .filter_map(|(name, value)| {
-                let output = serde_json::from_value(value).ok()?;
-                Some((name, Kept::from_stored(output)))
-            })
+            .filter_map(|(name, value)| Some((name, Kept::from_stored(&value)?)))
             .collect();
+        let mut looks: Vec<Look> = Vec::new();
+        for value in &stored.looks {
+            let id = value.get("id").and_then(Value::as_str).unwrap_or_default();
+            let name = value
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (Ok(name), Some(bands)) = (look_name(name), bands_kept(value.get("bands"))) else {
+                continue;
+            };
+            let taken =
+                BUILT_IN.iter().any(|(b, _, _)| *b == id) || looks.iter().any(|l| l.id == id);
+            if !id.is_empty() && !taken && looks.len() < MOST_LOOKS {
+                looks.push(Look {
+                    id: id.to_string(),
+                    name,
+                    bands,
+                });
+            }
+        }
         Book {
             v: BOOK_VERSION,
             last: stored.last,
+            looks,
             outputs,
         }
     }
 
-    /// The book to keep.
+    /// The book to keep (version 2).
     pub fn to_json(&self) -> String {
         let outputs: BTreeMap<String, StoredOutput> = self
             .outputs
@@ -834,9 +1155,75 @@ impl Book {
         let stored = Stored {
             v: BOOK_VERSION,
             last: self.last.clone(),
+            looks: self
+                .looks
+                .iter()
+                .map(|l| serde_json::to_value(l).expect("a look is plain data"))
+                .collect(),
             outputs,
         };
         serde_json::to_string(&stored).expect("a book is plain data")
+    }
+
+    /// Saves `bands` as a look named `name`, after the others; its id is new. Refused past `MOST_LOOKS`, or for a
+    /// name that is empty or too long.
+    pub fn save_look(&mut self, name: &str, bands: [f64; 10]) -> Result<String> {
+        let name = look_name(name)?;
+        if self.looks.len() >= MOST_LOOKS {
+            return refused(format!(
+                "You can keep up to {MOST_LOOKS} looks of your own. Delete one to save this one"
+            ));
+        }
+        let id = loop {
+            let mut bytes = [0u8; 4];
+            getrandom::fill(&mut bytes).map_err(|e| Error::Refused(e.to_string()))?;
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let id = format!("my-{hex}");
+            if !self.looks.iter().any(|l| l.id == id) {
+                break id;
+            }
+        };
+        self.looks.push(Look {
+            id: id.clone(),
+            name,
+            bands: bands.map(|b| stepped(b, BAND_MOST).unwrap_or(0.0)),
+        });
+        Ok(id)
+    }
+
+    /// Gives a saved look another name.
+    pub fn rename_look(&mut self, id: &str, name: &str) -> Result<()> {
+        let name = look_name(name)?;
+        match self.looks.iter_mut().find(|l| l.id == id) {
+            Some(look) => {
+                look.name = name;
+                Ok(())
+            }
+            None => refused("That look is not one of yours"),
+        }
+    }
+
+    /// Deletes a saved look. An output whose bands it set keeps them, as a curve of its own.
+    pub fn delete_look(&mut self, id: &str) -> Result<()> {
+        let before = self.looks.len();
+        self.looks.retain(|l| l.id != id);
+        if self.looks.len() == before {
+            return refused("That look is not one of yours");
+        }
+        for kept in self.outputs.values_mut() {
+            if kept.eq.look.as_deref() == Some(id) {
+                kept.eq.look = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// A look by its id: Stash's own or a saved one.
+    pub fn look(&self, id: &str) -> Option<Look> {
+        built_in()
+            .into_iter()
+            .chain(self.looks.iter().cloned())
+            .find(|l| l.id == id)
     }
 
     /// The equalizer of `output`; off when it has none.
@@ -851,7 +1238,7 @@ impl Book {
     /// it removes the entry, so the book stays small. A correction that could not be read again goes: the listener
     /// has changed this output's equalizer since being told.
     pub fn put(&mut self, output: &str, description: &str, eq: Eq) {
-        if eq == Eq::default() {
+        if !eq.on && !eq.is_set() {
             self.outputs.remove(output);
             return;
         }
@@ -866,16 +1253,36 @@ impl Book {
 }
 
 impl Kept {
-    fn from_stored(stored: StoredOutput) -> Kept {
+    /// One output as kept, version 2 or version 1 (see `Book::from_json`); None when it is not an object.
+    fn from_stored(stored: &Value) -> Option<Kept> {
+        let stored = stored.as_object()?;
+        let field = |name: &str| stored.get(name);
+        let (bands, look) = match bands_kept(field("bands")) {
+            Some(bands) => (
+                bands,
+                field("look").and_then(Value::as_str).map(str::to_string),
+            ),
+            // Version 1 had no bands: flat, which is the look Flat.
+            None => ([0.0; 10], Some("flat".to_string())),
+        };
         let mut eq = Eq {
-            on: stored.on,
-            bass: stored.bass,
-            treble: stored.treble,
+            on: field("on").and_then(Value::as_bool).unwrap_or(false),
+            bands,
+            bass: tone_kept(field("bass"), V1_TONE_DB.0),
+            treble: tone_kept(field("treble"), V1_TONE_DB.1),
+            look,
             correction: None,
         };
+        let description = field("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let correction = field("correction")
+            .cloned()
+            .and_then(|c| serde_json::from_value::<StoredCorrection>(c).ok());
         let mut trouble = None;
         let mut unread = None;
-        if let Some(kept) = stored.correction {
+        if let Some(kept) = correction {
             match read_text(kept.source.clone(), &kept.file) {
                 Ok(correction) => {
                     eq.correction = Some(Correction {
@@ -895,20 +1302,22 @@ impl Kept {
                 }
             }
         }
-        Kept {
-            description: stored.description,
+        Some(Kept {
+            description,
             eq,
             trouble,
             unread,
-        }
+        })
     }
 
     fn stored(&self) -> StoredOutput {
         StoredOutput {
             description: self.description.clone(),
             on: self.eq.on,
+            bands: self.eq.bands,
             bass: self.eq.bass,
             treble: self.eq.treble,
+            look: self.eq.look.clone(),
             correction: self
                 .eq
                 .correction
@@ -1300,6 +1709,17 @@ fn fixed(x: f64, decimals: usize) -> String {
     }
 }
 
+/// A number as an Equalizer APO file writes it: at most four decimals, no trailing zeros, a plain minus ("-6.4").
+fn apo_number(x: f64) -> String {
+    let text = fixed(x, 4);
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-" {
+        "0".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 /// A number as the listener reads it: at most three decimals, no trailing zeros, and a true minus sign ("−6.4").
 fn words_of(x: f64) -> String {
     let text = fixed(x, 3);
@@ -1347,12 +1767,23 @@ mod tests {
         }
     }
 
-    fn on(correction: Option<Correction>, bass: Tilt, treble: Tilt) -> Eq {
+    /// On, with Bass and Treble in dB (version 1's More was +4 and +3, Less −4 and −3) and the bands flat.
+    fn on(correction: Option<Correction>, bass: f64, treble: f64) -> Eq {
         Eq {
             on: true,
             bass,
             treble,
             correction,
+            ..Eq::default()
+        }
+    }
+
+    /// On, with these bands and nothing else.
+    fn bands(bands: [f64; 10]) -> Eq {
+        Eq {
+            on: true,
+            bands,
+            ..Eq::default()
         }
     }
 
@@ -1809,55 +2240,43 @@ mod tests {
         let six = made_up(vec![pk(1000.0, 6.0, 1.41)], 0.0);
         let off = Eq {
             correction: Some(six.clone()),
-            bass: Tilt::More,
+            bass: 4.0,
             ..Eq::default()
         };
         assert!(off.is_flat());
         assert_eq!(
-            (off.peak_db(), off.room_db(), off.describe()),
+            (off.peak_db(), off.room_db(), off.describe(&[])),
             (0.0, 0.0, None)
         );
         assert_eq!(Chain::plan(&off, Some(44_100)), None);
-        assert!(on(None, Tilt::AsIs, Tilt::AsIs).is_flat());
+        assert!(on(None, 0.0, 0.0).is_flat());
         // A peak's dB at its own frequency is its gain exactly (|H(e^jw0)| = A² in the cookbook), and that
         // frequency is among the points: +6 peaks at 6, and the room adds the margin of 1.
-        let one = on(Some(six.clone()), Tilt::AsIs, Tilt::AsIs);
+        let one = on(Some(six.clone()), 0.0, 0.0);
         assert!((one.peak_db() - 6.0).abs() < 0.01 && (one.room_db() - 7.0).abs() < 0.01);
         // dBs add: two alike peaks are 12 at their frequency.
         let two = made_up(vec![pk(1000.0, 6.0, 1.41), pk(1000.0, 6.0, 1.41)], 0.0);
-        assert!((on(Some(two), Tilt::AsIs, Tilt::AsIs).peak_db() - 12.0).abs() < 0.01);
+        assert!((on(Some(two), 0.0, 0.0).peak_db() - 12.0).abs() < 0.01);
         // More bass is a +4 dB low shelf, whose whole gain is reached at 0 Hz.
-        let bass = on(None, Tilt::More, Tilt::AsIs);
+        let bass = on(None, 4.0, 0.0);
         assert!((bass.peak_db() - 4.0).abs() < 0.01 && (bass.room_db() - 5.0).abs() < 0.01);
         // Cuts only leave nothing to make room for.
         let cuts = made_up(vec![pk(1000.0, -6.0, 1.41), pk(3000.0, -2.0, 2.0)], 0.0);
-        assert_eq!(on(Some(cuts), Tilt::Less, Tilt::Less).room_db(), 0.0);
+        assert_eq!(on(Some(cuts), -4.0, -3.0).room_db(), 0.0);
         // A file's preamp is the room when it asks for more: −10 against a peak of 6.2 (and the margin, 7.2) is 10.
-        let preamp = on(
-            Some(made_up(vec![pk(1000.0, 6.2, 1.41)], -10.0)),
-            Tilt::AsIs,
-            Tilt::AsIs,
-        );
+        let preamp = on(Some(made_up(vec![pk(1000.0, 6.2, 1.41)], -10.0)), 0.0, 0.0);
         assert!((preamp.peak_db() - 6.2).abs() < 0.01 && (preamp.room_db() - 10.0).abs() < 1e-9);
         // A positive preamp is not applied: +3 leaves +6's room at 7, and a cut's at 0.
-        let louder = on(
-            Some(made_up(vec![pk(1000.0, 6.0, 1.41)], 3.0)),
-            Tilt::AsIs,
-            Tilt::AsIs,
-        );
+        let louder = on(Some(made_up(vec![pk(1000.0, 6.0, 1.41)], 3.0)), 0.0, 0.0);
         assert!((louder.room_db() - 7.0).abs() < 0.01);
-        let cut = on(
-            Some(made_up(vec![pk(1000.0, -6.0, 1.41)], 3.0)),
-            Tilt::AsIs,
-            Tilt::AsIs,
-        );
+        let cut = on(Some(made_up(vec![pk(1000.0, -6.0, 1.41)], 3.0)), 0.0, 0.0);
         assert_eq!(cut.room_db(), 0.0);
         // In words.
-        assert_eq!(one.describe().as_deref(), Some("Test Phones"));
-        let more = on(Some(six), Tilt::More, Tilt::AsIs);
-        assert_eq!(more.describe().as_deref(), Some("Test Phones, more bass"));
-        let tones = on(None, Tilt::Less, Tilt::More);
-        assert_eq!(tones.describe().as_deref(), Some("less bass, more treble"));
+        assert_eq!(one.describe(&[]).as_deref(), Some("Test Phones"));
+        let more = on(Some(six), 4.0, 0.0);
+        assert_eq!(more.describe(&[]).as_deref(), Some("bass +4, Test Phones"));
+        let tones = on(None, -4.0, 3.0);
+        assert_eq!(tones.describe(&[]).as_deref(), Some("bass −4, treble +3"));
     }
 
     #[test]
@@ -1871,21 +2290,37 @@ mod tests {
             ],
             -4.0,
         );
-        let eq = on(Some(c.clone()), Tilt::More, Tilt::AsIs);
+        let eq = on(Some(c.clone()), 4.0, 0.0);
         let ids = |rate| -> Vec<String> {
             let chain = Chain::plan(&eq, rate).unwrap();
             chain.slots.iter().map(|s| s.id.clone()).collect()
         };
-        let all = ["c0", "c1", "c2", "c3", "bass", "treble"];
+        let graphic: Vec<String> = (0..10).map(|j| format!("g{j}")).collect();
+        let all: Vec<String> = [
+            graphic.clone(),
+            ["bass", "treble", "c0", "c1", "c2", "c3"]
+                .map(String::from)
+                .to_vec(),
+        ]
+        .concat();
         assert_eq!(ids(None), all);
         // 0.49 × 44.1 kHz is 21,609 Hz, so 20 kHz is kept; 0.49 × 32 kHz is 15,680 Hz, so 16 kHz (and 20) are not.
         assert_eq!(ids(Some(44_100)), all);
-        assert_eq!(ids(Some(32_000)), ["c0", "c1", "bass", "treble"]);
-        let chain = Chain::plan(&eq, None).unwrap();
-        assert_eq!(chain.slots[1].band, c.bands[1]);
+        let low: Vec<String> = [
+            graphic[..9].to_vec(),
+            ["bass", "treble", "c0", "c1"].map(String::from).to_vec(),
+        ]
+        .concat();
         assert_eq!(
-            (chain.slots[4].band.db, chain.slots[5].band.db),
-            (BASS.2, 0.0)
+            ids(Some(32_000)),
+            low,
+            "16 kHz is not held at 32 kHz either"
+        );
+        let chain = Chain::plan(&eq, None).unwrap();
+        assert_eq!(chain.slots[13].band, c.bands[1]);
+        assert_eq!(
+            (chain.slots[10].band.db, chain.slots[11].band.db),
+            (V1_TONE_DB.0, 0.0)
         );
         assert_eq!(chain.gain, 10f64.powf(-eq.room_db() / 20.0));
         // The shape is the filters, whatever their gains and the preamp.
@@ -1894,11 +2329,11 @@ mod tests {
             bands: c.bands.iter().map(|b| Band { db: -b.db, ..*b }).collect(),
             ..c.clone()
         };
-        let other = Chain::plan(&on(Some(other), Tilt::Less, Tilt::More), None).unwrap();
+        let other = Chain::plan(&on(Some(other), -4.0, 3.0), None).unwrap();
         assert!(chain.same_shape(&other) && chain.same_shape(&chain.flat()));
         let mut moved = c.clone();
         moved.bands[0].hz = 3100.0;
-        let moved = Chain::plan(&on(Some(moved), Tilt::More, Tilt::AsIs), None).unwrap();
+        let moved = Chain::plan(&on(Some(moved), 4.0, 0.0), None).unwrap();
         assert!(!chain.same_shape(&moved));
         // Flat: the same filters at 0 dB, the preamp at 1.
         let flat = chain.flat();
@@ -1917,20 +2352,22 @@ mod tests {
     #[test]
     fn the_strings_mpv_reads_are_exact() {
         // More bass alone: its shelf's whole +4 dB is reached at 0 Hz, and its Q of 0.71 (a hair above 1/√2) rises a
-        // hair above that just past the corner, so the room is 5.00007 dB and the preamp "0.562337116". The graph after "%306%" is 306 bytes: the preamp
-        // 19 + 123 (the glide with an 11-character gain) + 29, the shelves 50 and 54, aformat 28, and 3 commas.
-        let more_bass = Chain::plan(&on(None, Tilt::More, Tilt::AsIs), Some(44_100)).unwrap();
+        // hair above that just past the corner, so the room is 5.00007 dB and the preamp "0.562337116". The ten bands
+        // are there at 0 dB, which passes the music through exactly. The graph after "%1073%" is 1073 bytes: the
+        // preamp 19 + 123 (the glide with an 11-character gain) + 29, the bands 604, the shelves 61 and 65, the safety
+        // 130, aformat 28, and 14 commas.
+        let more_bass = Chain::plan(&on(None, 4.0, 0.0), Some(44_100)).unwrap();
         assert_eq!(
             more_bass.af(),
-            "@frames:lavfi=%22%asetnsamples=n=256:p=0,@eq:lavfi=%306%volume@pre=volume='if(isnan(volume)+lte(abs(0.562337116-volume),1024/sample_rate),0.562337116,volume+1024/sample_rate*sgn(0.562337116-volume))':eval=frame:precision=double,lowshelf@bass=f=105.000:t=q:w=0.7100:g=4.000:r=f64,highshelf@treble=f=6000.000:t=q:w=0.7100:g=0.000:r=f64,aformat@out=sample_fmts=fltp"
+            "@frames:lavfi=%22%asetnsamples=n=256:p=0,@eq:lavfi=%1073%volume@pre=volume='if(isnan(volume)+lte(abs(0.562337116-volume),1024/sample_rate),0.562337116,volume+1024/sample_rate*sgn(0.562337116-volume))':eval=frame:precision=double,equalizer@g0=f=31.250:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g1=f=62.500:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g2=f=125.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g3=f=250.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g4=f=500.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g5=f=1000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g6=f=2000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g7=f=4000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g8=f=8000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g9=f=16000.000:t=q:w=1.414213562:g=0.000000000:r=f64,lowshelf@bass=f=105.000:t=q:w=0.710000000:g=4.000000000:r=f64,highshelf@treble=f=6000.000:t=q:w=0.710000000:g=0.000000000:r=f64,acompressor@safety=level_in=1:threshold=0.966051:ratio=20:attack=0.01:release=50:makeup=1:knee=1:link=maximum:detection=peak:mix=1,aformat@out=sample_fmts=fltp"
         );
-        // A cut alone needs no room: the preamp is 1. Its graph is 358 bytes (the peak's 51 and one more comma).
+        // A cut alone needs no room: the preamp is 1. Its graph is 1136 bytes (the peak's 62 and one more comma).
         let cut = made_up(vec![pk(1000.0, -3.0, 1.41)], 0.0);
-        let cut = Chain::plan(&on(Some(cut), Tilt::AsIs, Tilt::AsIs), Some(44_100)).unwrap();
+        let cut = Chain::plan(&on(Some(cut), 0.0, 0.0), Some(44_100)).unwrap();
         assert_eq!(cut.gain, 1.0);
         assert_eq!(
             cut.af(),
-            "@frames:lavfi=%22%asetnsamples=n=256:p=0,@eq:lavfi=%358%volume@pre=volume='if(isnan(volume)+lte(abs(1.000000000-volume),1024/sample_rate),1.000000000,volume+1024/sample_rate*sgn(1.000000000-volume))':eval=frame:precision=double,equalizer@c0=f=1000.000:t=q:w=1.4100:g=-3.000:r=f64,lowshelf@bass=f=105.000:t=q:w=0.7100:g=0.000:r=f64,highshelf@treble=f=6000.000:t=q:w=0.7100:g=0.000:r=f64,aformat@out=sample_fmts=fltp"
+            "@frames:lavfi=%22%asetnsamples=n=256:p=0,@eq:lavfi=%1136%volume@pre=volume='if(isnan(volume)+lte(abs(1.000000000-volume),1024/sample_rate),1.000000000,volume+1024/sample_rate*sgn(1.000000000-volume))':eval=frame:precision=double,equalizer@g0=f=31.250:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g1=f=62.500:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g2=f=125.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g3=f=250.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g4=f=500.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g5=f=1000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g6=f=2000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g7=f=4000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g8=f=8000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g9=f=16000.000:t=q:w=1.414213562:g=0.000000000:r=f64,lowshelf@bass=f=105.000:t=q:w=0.710000000:g=0.000000000:r=f64,highshelf@treble=f=6000.000:t=q:w=0.710000000:g=0.000000000:r=f64,equalizer@c0=f=1000.000:t=q:w=1.410000000:g=-3.000000000:r=f64,acompressor@safety=level_in=1:threshold=0.966051:ratio=20:attack=0.01:release=50:makeup=1:knee=1:link=maximum:detection=peak:mix=1,aformat@out=sample_fmts=fltp"
         );
         // Far ends of what a filter may be, and every width.
         let far = made_up(
@@ -1941,7 +2378,7 @@ mod tests {
             ],
             -0.0001,
         );
-        let far = Chain::plan(&on(Some(far), Tilt::Less, Tilt::More), Some(192_000)).unwrap();
+        let far = Chain::plan(&on(Some(far), -4.0, 3.0), Some(192_000)).unwrap();
         for chain in [&more_bass, &cut, &far] {
             // %n% is the byte count of what follows it, in each entry.
             for entry in [FRAMES.to_string(), chain.entry()] {
@@ -2026,7 +2463,7 @@ mod tests {
         let dbs = |slots: &[Slot]| -> Vec<(String, String)> {
             slots
                 .iter()
-                .map(|s| (s.id.clone(), fixed(s.band.db, 3)))
+                .map(|s| (s.id.clone(), fixed(s.band.db, DECIMALS)))
                 .collect()
         };
         match to {
@@ -2057,7 +2494,7 @@ mod tests {
             target: target.into(),
         };
         let c = made_up(vec![pk(100.0, 6.0, 1.0), pk(3000.0, -3.0, 2.0)], 0.0);
-        let b = plan(&on(Some(c.clone()), Tilt::AsIs, Tilt::AsIs));
+        let b = plan(&on(Some(c.clone()), 0.0, 0.0));
         assert!(b.gain < 1.0);
 
         // On: written at flat, then the preamp falls and is waited for, then the filters move, the falling one
@@ -2069,8 +2506,8 @@ mod tests {
                 Step::Send(vec![pre(&b)]),
                 Step::Wait((1.0 - b.gain).abs() / 4.0),
                 Step::Send(vec![
-                    g("equalizer@c1", "-3.000"),
-                    g("equalizer@c0", "6.000")
+                    g("equalizer@c1", "-3.000000000"),
+                    g("equalizer@c0", "6.000000000")
                 ]),
             ]
         );
@@ -2079,7 +2516,10 @@ mod tests {
         assert_eq!(
             check(Some(&b), None),
             [
-                Step::Send(vec![g("equalizer@c0", "0.000"), g("equalizer@c1", "0.000")]),
+                Step::Send(vec![
+                    g("equalizer@c0", "0.000000000"),
+                    g("equalizer@c1", "0.000000000")
+                ]),
                 Step::Wait(0.0),
                 Step::Send(vec![pre(&b.flat())]),
                 Step::Wait((1.0 - b.gain).abs() / 4.0),
@@ -2088,28 +2528,28 @@ mod tests {
         );
         // More bass raises the curve near 100 Hz, so the room goes up: the preamp falls first and is waited for, and
         // only Bass is sent.
-        let more = plan(&on(Some(c.clone()), Tilt::More, Tilt::AsIs));
+        let more = plan(&on(Some(c.clone()), 4.0, 0.0));
         assert!(more.gain < b.gain);
         assert_eq!(
             check(Some(&b), Some(&more)),
             [
                 Step::Send(vec![pre(&more)]),
                 Step::Wait((b.gain - more.gain).abs() / 4.0),
-                Step::Send(vec![g("lowshelf@bass", "4.000")]),
+                Step::Send(vec![g("lowshelf@bass", "4.000000000")]),
             ]
         );
         // And back: the room goes down, so the preamp rises last, after a wait.
         assert_eq!(
             check(Some(&more), Some(&b)),
             [
-                Step::Send(vec![g("lowshelf@bass", "0.000")]),
+                Step::Send(vec![g("lowshelf@bass", "0.000000000")]),
                 Step::Wait(0.0),
                 Step::Send(vec![pre(&b)]),
             ]
         );
         // In one send, the gains that fall go before those that rise.
-        let up = plan(&on(Some(c.clone()), Tilt::More, Tilt::Less));
-        let down = plan(&on(Some(c.clone()), Tilt::Less, Tilt::More));
+        let up = plan(&on(Some(c.clone()), 4.0, -3.0));
+        let down = plan(&on(Some(c.clone()), -4.0, 3.0));
         let filters: Vec<Vec<Cmd>> = check(Some(&up), Some(&down))
             .into_iter()
             .filter_map(|step| match step {
@@ -2120,16 +2560,16 @@ mod tests {
         assert_eq!(
             filters,
             [vec![
-                g("lowshelf@bass", "-4.000"),
-                g("highshelf@treble", "3.000")
+                g("lowshelf@bass", "-4.000000000"),
+                g("highshelf@treble", "3.000000000")
             ]]
         );
         // Another correction goes through flat: down to flat and a wait, as for off, then the new one written at
         // flat, then up to it, as for on.
         let other = plan(&on(
             Some(made_up(vec![pk(250.0, 5.0, 1.4)], -2.0)),
-            Tilt::More,
-            Tilt::AsIs,
+            4.0,
+            0.0,
         ));
         assert!(!more.same_shape(&other));
         let steps = check(Some(&more), Some(&other));
@@ -2157,8 +2597,10 @@ mod tests {
         let correction = read_apo(text.as_bytes(), "Test Phones ParametricEQ.txt").unwrap();
         let phones = Eq {
             on: true,
-            bass: Tilt::More,
-            treble: Tilt::AsIs,
+            bands: [1.0, 1.5, 0.0, 0.0, -0.5, 0.0, 0.0, 2.0, 0.0, -12.0],
+            bass: 4.0,
+            treble: 0.0,
+            look: None,
             correction: Some(correction),
         };
         let mut book = Book {
@@ -2170,7 +2612,7 @@ mod tests {
             "auto",
             "Autoselect device",
             Eq {
-                treble: Tilt::Less,
+                treble: -3.0,
                 ..Eq::default()
             },
         );
@@ -2179,16 +2621,18 @@ mod tests {
         let kept: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
             (&kept["v"], &kept["last"]),
-            (&serde_json::json!(1), &serde_json::json!("wasapi/{a}"))
+            (&serde_json::json!(2), &serde_json::json!("wasapi/{a}"))
         );
         assert_eq!(
             kept["outputs"]["wasapi/{a}"],
             serde_json::json!({
-                "description": "Headphones (Test)", "on": true, "bass": "more", "treble": "as-is",
+                "description": "Headphones (Test)", "on": true,
+                "bands": [1.0, 1.5, 0.0, 0.0, -0.5, 0.0, 0.0, 2.0, 0.0, -12.0], "bass": 4.0, "treble": 0.0, "look": null,
                 "correction": {"name": "Test Phones", "file": "Test Phones ParametricEQ.txt", "source": text}
             })
         );
-        assert_eq!(kept["outputs"]["auto"]["treble"], "less");
+        assert_eq!(kept["outputs"]["auto"]["treble"], -3.0);
+        assert_eq!(kept["looks"], serde_json::json!([]));
         assert!(kept["outputs"]["auto"]["correction"].is_null());
         assert!(!json.contains("trouble"));
 
@@ -2207,7 +2651,7 @@ mod tests {
         ] {
             let empty = Book::from_json(garbage);
             assert!(
-                empty.outputs.is_empty() && empty.last.is_none() && empty.v == 1,
+                empty.outputs.is_empty() && empty.last.is_none() && empty.v == BOOK_VERSION,
                 "{garbage}"
             );
         }
@@ -2219,7 +2663,8 @@ mod tests {
         assert_eq!(
             kept.eq,
             Eq {
-                bass: Tilt::More,
+                bass: 4.0,
+                look: Some("flat".into()),
                 ..Eq::default()
             }
         );
@@ -2323,11 +2768,15 @@ mod tests {
         // At 22.05 kHz the cut at 11.5 kHz is left out (0.49 of the rate is 10,804 Hz) while the boost below it
         // stays: that file's curve rises higher than the room every song gets, so it gets more.
         let c = made_up(vec![pk(10_000.0, 10.0, 0.7), pk(11_500.0, -10.0, 0.7)], 0.0);
-        let eq = on(Some(c), Tilt::AsIs, Tilt::AsIs);
+        let eq = on(Some(c), 0.0, 0.0);
         let usual = Chain::plan(&eq, Some(44_100)).unwrap();
         assert_eq!(usual.gain, 10f64.powf(-eq.room_db() / 20.0));
         let low = Chain::plan(&eq, Some(22_050)).unwrap();
-        assert_eq!(low.slots.len(), 3, "the cut is left out");
+        assert_eq!(
+            low.slots.len(),
+            12,
+            "the cut and the 16 kHz band are left out"
+        );
         let bands: Vec<Band> = low.slots.iter().map(|s| s.band).collect();
         let peak = peak_at(&bands, 22_050.0);
         assert!(peak > eq.room_db(), "{peak} against {}", eq.room_db());
@@ -2343,7 +2792,7 @@ mod tests {
         // falling one) has a bump of several dB: the preamp goes down for the filters' change and back up after.
         let steep = |db| Band::new(Kind::LowShelf, 1000.0, Width::Q(5.0), db).unwrap();
         let c = made_up(vec![steep(-6.0), steep(6.0)], 0.0);
-        let b = Chain::plan(&on(Some(c), Tilt::AsIs, Tilt::AsIs), Some(44_100)).unwrap();
+        let b = Chain::plan(&on(Some(c), 0.0, 0.0), Some(44_100)).unwrap();
         assert_eq!(fixed(b.gain, 9), fixed(1.0, 9));
         for (from, to) in [(None, Some(&b)), (Some(&b), None)] {
             let steps = transition(from, to);
@@ -2355,11 +2804,11 @@ mod tests {
             assert_eq!(preamps, 2, "{steps:?}");
         }
         // Bass and Treble (Q 0.71) are taken as gentle: no dip for them.
-        let plain = Chain::plan(&on(None, Tilt::More, Tilt::More), Some(44_100)).unwrap();
-        let less = Chain::plan(&on(None, Tilt::Less, Tilt::More), Some(44_100)).unwrap();
+        let plain = Chain::plan(&on(None, 4.0, 3.0), Some(44_100)).unwrap();
+        let less = Chain::plan(&on(None, -4.0, 3.0), Some(44_100)).unwrap();
         let steps = transition(Some(&plain), Some(&less));
         play_on_paper(Some(&plain), Some(&less), &steps);
-        assert!(!bumpy(&plain.slots[0].band));
+        assert!(!plain.slots.iter().any(|s| bumpy(&s.band)));
     }
 
     #[test]
@@ -2429,10 +2878,350 @@ mod tests {
         // Once the listener changes this output's equalizer, it goes.
         let eq = Eq {
             on: true,
-            bass: Tilt::Less,
+            bass: -4.0,
             ..again.get("wasapi/{a}")
         };
         again.put("wasapi/{a}", "Headphones (Test)", eq);
         assert!(!again.to_json().contains("Old Phones"));
+    }
+
+    /// What the ten peaks at `gains` raise the sound by at each band's frequency, at 48 kHz.
+    fn heard(gains: &[f64; 10]) -> [f64; 10] {
+        let bands = graphic_bands(gains);
+        std::array::from_fn(|j| {
+            bands
+                .iter()
+                .map(|b| b.response_db(GRAPHIC_HZ[j], SOLVE_RATE))
+                .sum()
+        })
+    }
+
+    #[test]
+    fn the_solve_makes_each_slider_what_is_heard_at_its_band() {
+        // All zero is all zero, exactly: nothing to solve.
+        assert_eq!(solve(&[0.0; 10]), [0.0; 10]);
+        // Every look Stash comes with, and a few hard ones a listener can make: each band's slider is heard at its
+        // frequency within a twentieth of a dB.
+        let mut targets: Vec<[f64; 10]> = BUILT_IN.iter().map(|(_, _, b)| *b).collect();
+        targets.push([6.0; 10]);
+        targets.push([-12.0; 10]);
+        for j in 0..10 {
+            let mut one = [0.0; 10];
+            one[j] = 12.0;
+            targets.push(one);
+        }
+        for t in &targets {
+            let g = solve(t);
+            let h = heard(&g);
+            for j in 0..10 {
+                assert!(
+                    (h[j] - t[j]).abs() < 0.05,
+                    "{t:?}: band {j} heard {} for {}",
+                    h[j],
+                    t[j]
+                );
+            }
+            // Each band's own filter is held within ±18 dB.
+            assert!(g.iter().all(|x| x.abs() <= SOLVED_MOST));
+        }
+        // Sliders that zigzag ±12 cannot all be heard (the bands overlap): the gains are held at ±18.
+        let zigzag: [f64; 10] = std::array::from_fn(|j| if j % 2 == 0 { 12.0 } else { -12.0 });
+        let g = solve(&zigzag);
+        assert!(g.iter().any(|x| x.abs() == SOLVED_MOST), "{g:?}");
+        assert!(g.iter().all(|x| x.abs() <= SOLVED_MOST));
+        // The same gains at every rate: the chain at 44.1 kHz plays what the solve worked out at 48.
+        let warm = bands(BUILT_IN[2].2);
+        let chain = Chain::plan(&warm, Some(44_100)).unwrap();
+        let solved = solve(&warm.bands);
+        for j in 0..10 {
+            assert_eq!(chain.slots[j].band.db, solved[j]);
+            assert_eq!(chain.slots[j].band.width, Width::Q(SQRT_2));
+        }
+    }
+
+    #[test]
+    fn a_slider_moves_in_half_decibels_within_its_range() {
+        assert_eq!(stepped(0.25, BAND_MOST), Some(0.5));
+        assert_eq!(stepped(-0.25, BAND_MOST), Some(-0.5));
+        assert_eq!(stepped(0.2, BAND_MOST), Some(0.0));
+        assert_eq!(stepped(13.0, BAND_MOST), Some(12.0));
+        assert_eq!(stepped(-7.0, TONE_MOST), Some(-6.0));
+        assert_eq!(stepped(f64::NAN, TONE_MOST), None);
+        assert!(stepped(-0.1, TONE_MOST).unwrap().is_sign_positive());
+        assert_eq!(
+            [2.0, -0.5, 0.0, -0.0, 12.0, 0.04].map(db_words),
+            ["+2", "−0.5", "0", "0", "+12", "0"]
+        );
+    }
+
+    #[test]
+    fn a_look_is_named_by_its_bands_and_the_words_say_what_is_on() {
+        let saved = vec![Look {
+            id: "my-1".into(),
+            name: "Night".into(),
+            bands: BUILT_IN[2].2,
+        }];
+        let mut eq = bands(BUILT_IN[2].2);
+        // The same bands as Warm: Warm, unless the listener chose the saved one.
+        assert_eq!(eq.look_of(&saved).as_deref(), Some("warm"));
+        eq.look = Some("my-1".into());
+        assert_eq!(eq.look_of(&saved).as_deref(), Some("my-1"));
+        assert_eq!(eq.describe(&saved).as_deref(), Some("Night"));
+        // A band moved: a curve of the listener's own.
+        eq.bands[0] += 0.5;
+        assert_eq!(eq.look_of(&saved), None);
+        assert_eq!(eq.describe(&saved).as_deref(), Some("your curve"));
+        let all = Eq {
+            bass: 2.0,
+            treble: -1.5,
+            correction: Some(made_up(vec![pk(1000.0, -3.0, 1.0)], 0.0)),
+            ..bands(BUILT_IN[1].2)
+        };
+        assert_eq!(
+            all.describe(&[]).as_deref(),
+            Some("Bass, bass +2, treble −1.5, Test Phones")
+        );
+        assert_eq!(bands([0.0; 10]).describe(&[]), None);
+        assert_eq!(bands([0.0; 10]).look_of(&[]).as_deref(), Some("flat"));
+    }
+
+    #[test]
+    fn holding_to_compare_plays_the_song_flat_at_the_curve_s_loudness() {
+        // Flat: nothing to compare.
+        assert_eq!(bands([0.0; 10]).compare_db(), 0.0);
+        assert_eq!(Chain::compare(&bands([0.0; 10]), Some(44_100)), None);
+        // Every band +6: the curve is +6 over most of the grid (less at its ends), and it rises a little above 6
+        // between bands, so the room is about 7.8 dB: the song with it is about 2.6 dB under the song as it was made.
+        let up = bands([6.0; 10]);
+        let level = up.compare_db();
+        assert!((-3.0..=-2.0).contains(&level), "{level}");
+        // Cuts only: no room, and the song with them is about as much quieter as the cuts take away.
+        let down = bands([-6.0; 10]);
+        assert!(
+            (-5.5..=-4.5).contains(&down.compare_db()),
+            "{}",
+            down.compare_db()
+        );
+        // Never louder than the song as it was made, whatever the curve.
+        for (_, _, b) in BUILT_IN {
+            assert!(bands(b).compare_db() <= 0.0);
+        }
+        // Held: the plan's filters, all at 0 dB, and the preamp at the level, so the change is a glide.
+        let plan = Chain::plan(&up, Some(44_100)).unwrap();
+        let held = Chain::compare(&up, Some(44_100)).unwrap();
+        assert!(plan.same_shape(&held));
+        assert!(held.slots.iter().all(|s| s.band.db == 0.0));
+        assert!((held.gain - 10f64.powf(level / 20.0)).abs() < 1e-12);
+        let steps = transition(Some(&plan), Some(&held));
+        assert!(!steps.iter().any(|s| matches!(s, Step::Write(_))));
+        play_on_paper(Some(&plan), Some(&held), &steps);
+        let back = transition(Some(&held), Some(&plan));
+        play_on_paper(Some(&held), Some(&plan), &back);
+    }
+
+    #[test]
+    fn band_changes_glide_without_outrunning_the_room() {
+        // From Flat's chain (a tone keeps it on) through every look and back, one glide at a time.
+        let at = |b: [f64; 10]| {
+            Chain::plan(
+                &Eq {
+                    treble: 0.5,
+                    ..bands(b)
+                },
+                Some(44_100),
+            )
+            .unwrap()
+        };
+        let mut from = at([0.0; 10]);
+        let mut looks: Vec<[f64; 10]> = BUILT_IN.iter().map(|(_, _, b)| *b).collect();
+        looks.push(std::array::from_fn(
+            |j| if j % 2 == 0 { 12.0 } else { -12.0 },
+        ));
+        looks.push([0.0; 10]);
+        for b in looks {
+            let to = at(b);
+            assert!(from.same_shape(&to));
+            let steps = transition(Some(&from), Some(&to));
+            play_on_paper(Some(&from), Some(&to), &steps);
+            from = to;
+        }
+    }
+
+    #[test]
+    fn version_1_books_move_to_version_2_and_sound_the_same() {
+        let text = "Preamp: -4 dB\nFilter 1: ON PK Fc 1000 Hz Gain 3 dB Q 1\n";
+        for (bass, bass_db) in [("less", -4.0), ("as-is", 0.0), ("more", 4.0)] {
+            for (treble, treble_db) in [("less", -3.0), ("as-is", 0.0), ("more", 3.0)] {
+                let kept = serde_json::json!({
+                    "v": 1, "last": "wasapi/{a}",
+                    "outputs": {"wasapi/{a}": {
+                        "description": "Headphones (Test)", "on": true, "bass": bass, "treble": treble,
+                        "correction": {"name": "Test Phones", "file": "Test Phones.txt", "source": text}
+                    }}
+                });
+                let book = Book::from_json(&kept.to_string());
+                let eq = book.get("wasapi/{a}");
+                assert_eq!(
+                    (eq.on, eq.bands, eq.bass, eq.treble, eq.look.as_deref()),
+                    (true, [0.0; 10], bass_db, treble_db, Some("flat"))
+                );
+                assert_eq!(eq.correction.as_ref().unwrap().name, "Test Phones");
+                assert_eq!(book.last.as_deref(), Some("wasapi/{a}"));
+                // Kept again, it is version 2.
+                let again: serde_json::Value = serde_json::from_str(&book.to_json()).unwrap();
+                assert_eq!(again["v"], 2);
+                assert_eq!(again["outputs"]["wasapi/{a}"]["bass"], bass_db);
+                assert_eq!(Book::from_json(&book.to_json()), book);
+            }
+        }
+        // Version 1's shelves were these exact filters, so the sound is the same: More bass is a +4 dB low shelf at
+        // 105 Hz, Q 0.71.
+        let more = Book::from_json(
+            r#"{"v":1,"last":null,"outputs":{"auto":{"description":"","on":true,"bass":"more","treble":"as-is"}}}"#,
+        )
+        .get("auto");
+        let chain = Chain::plan(&more, Some(48_000)).unwrap();
+        let shelf = chain.slots.iter().find(|s| s.id == "bass").unwrap().band;
+        assert_eq!(
+            shelf,
+            Band::new(Kind::LowShelf, 105.0, Width::Q(0.71), 4.0).unwrap()
+        );
+        assert!(
+            chain
+                .slots
+                .iter()
+                .filter(|s| s.id.starts_with('g'))
+                .all(|s| s.band.db == 0.0)
+        );
+        // Read with care: a value that cannot be one is left at 0, a band list that is not ten numbers is flat.
+        let odd = Book::from_json(
+            r#"{"v":2,"last":null,"looks":[],"outputs":{"auto":{"on":true,"bands":[1,2],"bass":"loud","treble":40}}}"#,
+        )
+        .get("auto");
+        assert_eq!((odd.bands, odd.bass, odd.treble), ([0.0; 10], 0.0, 6.0));
+        let steps = Book::from_json(
+            r#"{"v":2,"last":null,"outputs":{"auto":{"on":true,"bands":[0.3,0,0,0,0,0,0,0,0,30],"bass":0.2,"treble":0,"look":"bass"}}}"#,
+        )
+        .get("auto");
+        assert_eq!(
+            (
+                steps.bands[0],
+                steps.bands[9],
+                steps.bass,
+                steps.look.as_deref()
+            ),
+            (0.5, 12.0, 0.0, Some("bass"))
+        );
+    }
+
+    #[test]
+    fn looks_are_saved_renamed_and_deleted_for_every_output() {
+        let mut book = Book::default();
+        let warm = BUILT_IN[2].2;
+        let id = book.save_look("  Late night ", warm).unwrap();
+        assert!(id.starts_with("my-") && id.len() == 11, "{id}");
+        assert_eq!(book.looks[0].name, "Late night");
+        assert_eq!(book.look(&id).unwrap().bands, warm);
+        assert_eq!(book.look("vocal").unwrap().name, "Vocal");
+        // Names: 1 to 24 characters.
+        assert_eq!(refusal(book.save_look("   ", warm)), "Give the look a name");
+        assert_eq!(
+            refusal(book.save_look(&"x".repeat(25), warm)),
+            "A look's name has at most 24 characters"
+        );
+        assert!(book.save_look(&"é".repeat(24), warm).is_ok());
+        // At most 12.
+        for n in 2..12 {
+            book.save_look(&format!("Look {n}"), [0.5; 10]).unwrap();
+        }
+        assert_eq!(book.looks.len(), MOST_LOOKS);
+        assert_eq!(
+            refusal(book.save_look("One more", warm)),
+            "You can keep up to 12 looks of your own. Delete one to save this one"
+        );
+        // Kept with the book, in order.
+        let again = Book::from_json(&book.to_json());
+        assert_eq!(again.looks, book.looks);
+        // Renamed; Stash's own cannot be.
+        book.rename_look(&id, "Night").unwrap();
+        assert_eq!(book.look(&id).unwrap().name, "Night");
+        assert_eq!(
+            refusal(book.rename_look("warm", "Mine")),
+            "That look is not one of yours"
+        );
+        // Deleted: an output it set keeps the bands, as its own curve.
+        book.put(
+            "auto",
+            "",
+            Eq {
+                look: Some(id.clone()),
+                ..bands(warm)
+            },
+        );
+        book.delete_look(&id).unwrap();
+        assert!(book.look(&id).is_none());
+        let eq = book.get("auto");
+        assert_eq!((eq.bands, eq.look), (warm, None));
+        assert_eq!(
+            refusal(book.delete_look(&id)),
+            "That look is not one of yours"
+        );
+        // A kept look under one of Stash's own ids, a second under the same id, or one past 12, is left out.
+        let kept = r#"{"v":2,"last":null,"looks":[{"id":"warm","name":"Mine","bands":[0,0,0,0,0,0,0,0,0,0]},{"id":"my-a","name":"A","bands":[1,1,1,1,1,1,1,1,1,1]},{"id":"my-a","name":"B","bands":[0,0,0,0,0,0,0,0,0,0]},{"id":"my-b","name":"","bands":[0,0,0,0,0,0,0,0,0,0]}],"outputs":{}}"#;
+        let read = Book::from_json(kept);
+        assert_eq!(read.looks.len(), 1);
+        assert_eq!(read.looks[0].name, "A");
+    }
+
+    #[test]
+    fn the_equalizer_is_written_as_a_file_equalizer_apo_reads_back() {
+        let eq = Eq {
+            on: false,
+            bass: 2.5,
+            treble: -1.0,
+            correction: Some(made_up(
+                vec![
+                    pk(105.123, -3.0, 1.0),
+                    Band::new(Kind::HighShelf, 9000.0, Width::Slope(1.0), 2.0).unwrap(),
+                    Band::new(Kind::Peak, 3000.0, Width::Octaves(1.5), -2.0).unwrap(),
+                ],
+                0.0,
+            )),
+            ..bands(BUILT_IN[3].2)
+        };
+        let text = eq.apo_text();
+        assert!(text.contains("Filter 1: ON PK Fc 31.25 Hz Gain "), "{text}");
+        assert!(text.contains("PK Fc 105.1230 Hz Gain -3 dB Q 1"), "{text}");
+        assert!(text.contains("HSC 12 dB Fc 9000 Hz Gain 2 dB"), "{text}");
+        assert!(text.contains("BW Oct 1.5"), "{text}");
+        let back = read_apo(text.as_bytes(), "Stash.txt").unwrap();
+        let on = Eq {
+            on: true,
+            ..eq.clone()
+        };
+        let played: Vec<Band> = on
+            .slots()
+            .into_iter()
+            .map(|s| s.band)
+            .filter(|b| b.db != 0.0)
+            .collect();
+        assert_eq!(back.bands.len(), played.len());
+        for (a, b) in back.bands.iter().zip(&played) {
+            let width = |w: Width| match w {
+                Width::Q(x) => ("q", x),
+                Width::Octaves(x) => ("o", x),
+                Width::Slope(x) => ("s", x),
+            };
+            let ((wa, xa), (wb, xb)) = (width(a.width), width(b.width));
+            assert!(
+                a.kind == b.kind && wa == wb && (xa - xb).abs() < 1e-4,
+                "{a:?} {b:?}"
+            );
+            assert!(
+                (a.hz - b.hz).abs() < 1e-3 && (a.db - b.db).abs() < 1e-4,
+                "{a:?} {b:?}"
+            );
+        }
+        assert!((back.preamp_db + on.room_db()).abs() < 1e-4);
     }
 }
