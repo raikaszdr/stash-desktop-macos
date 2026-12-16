@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use common::{RATE, Wav, library, read_wav, scratch, signal, write_wav};
 use stash_core::audio::Output;
-use stash_core::eq::{self, Book, Chain, Eq, Tilt};
+use stash_core::eq::{self, Book, Chain, Eq};
 use stash_core::player::{Player, PlayerState, QueueItem, Repeat, Settings};
 
 fn item(id: i64, locator: &str) -> QueueItem {
@@ -160,12 +160,14 @@ fn correction(text: &str) -> eq::Correction {
     eq::read_apo(text.as_bytes(), "Test Phones ParametricEQ.txt").unwrap()
 }
 
-fn with(correction: Option<eq::Correction>, bass: Tilt, treble: Tilt) -> Eq {
+/// On, with Bass and Treble in dB (version 1's More was +4 and +3, Less −4 and −3) and the bands flat.
+fn with(correction: Option<eq::Correction>, bass: f64, treble: f64) -> Eq {
     Eq {
         on: true,
         bass,
         treble,
         correction,
+        ..Eq::default()
     }
 }
 
@@ -332,9 +334,9 @@ fn off_or_flat_the_samples_go_through_untouched() {
     write_wav(&b, RATE, &input[join * 2..]);
     let kept_off = Eq {
         on: false,
-        ..with(Some(correction(CUT)), Tilt::More, Tilt::Less)
+        ..with(Some(correction(CUT)), 4.0, -3.0)
     };
-    let on_nothing = with(None, Tilt::AsIs, Tilt::AsIs);
+    let on_nothing = with(None, 0.0, 0.0);
     for (name, eq) in [
         ("off over a kept correction", kept_off),
         ("on with nothing set", on_nothing),
@@ -374,7 +376,7 @@ fn a_cut_does_what_the_math_says() {
     let input = signal(RATE as usize * 3);
     let song = dir.join("song.wav");
     write_wav(&song, RATE, &input);
-    let eq = with(Some(correction(CUT)), Tilt::AsIs, Tilt::AsIs);
+    let eq = with(Some(correction(CUT)), 0.0, 0.0);
     let played = play(
         &library,
         &dir.join("out.wav"),
@@ -426,7 +428,7 @@ fn a_file_plays_as_equalizer_apo_reads_it() {
                 Filter 5: ON LS Fc 150 Hz Gain -1.5 dB Q 0.8\r\n";
     let corr = correction(text);
     assert_eq!(corr.bands.len(), 5);
-    let eq = with(Some(corr), Tilt::AsIs, Tilt::AsIs);
+    let eq = with(Some(corr), 0.0, 0.0);
     let fcs = [250.0, 1000.0, 90.0, 7000.0, 150.0];
     let songs: Vec<_> = fcs
         .iter()
@@ -473,8 +475,8 @@ fn boosts_leave_room_and_nothing_clips() {
         Some(correction(
             "Filter 1: ON PK Fc 441 Hz Gain 12.0 dB Q 1.41\n",
         )),
-        Tilt::AsIs,
-        Tilt::AsIs,
+        0.0,
+        0.0,
     );
     assert!((eq.room_db() - 13.0).abs() < 0.02, "room {}", eq.room_db());
     let played = play(
@@ -556,7 +558,7 @@ fn turned_on_mid_song_it_glides_in_without_a_click_or_a_reopen() {
     let Some(library) = library() else { return };
     let dir = scratch("eq-on-mid");
     let (song, input) = long_song(&dir, 30);
-    let eq = with(None, Tilt::More, Tilt::AsIs);
+    let eq = with(None, 4.0, 0.0);
     let played = play(
         &library,
         &dir.join("out.wav"),
@@ -605,7 +607,7 @@ fn turned_off_mid_song_it_glides_out_and_the_samples_come_back_exact() {
     let Some(library) = library() else { return };
     let dir = scratch("eq-off-mid");
     let (song, input) = long_song(&dir, 30);
-    let on = with(None, Tilt::More, Tilt::AsIs);
+    let on = with(None, 4.0, 0.0);
     let off = Eq {
         on: false,
         ..on.clone()
@@ -666,9 +668,9 @@ fn tone_changes_up_and_down_mid_song_never_click_or_clip() {
     let Some(library) = library() else { return };
     let dir = scratch("eq-tones-mid");
     let (song, input) = long_song(&dir, 40);
-    let more = with(None, Tilt::More, Tilt::AsIs);
-    let less = with(None, Tilt::Less, Tilt::AsIs);
-    let less_bright = with(None, Tilt::Less, Tilt::More);
+    let more = with(None, 4.0, 0.0);
+    let less = with(None, -4.0, 0.0);
+    let less_bright = with(None, -4.0, 3.0);
     let played = play(
         &library,
         &dir.join("out.wav"),
@@ -708,13 +710,13 @@ fn a_new_correction_mid_song_goes_through_flat_without_a_click() {
     let Some(library) = library() else { return };
     let dir = scratch("eq-shape-mid");
     let (song, input) = long_song(&dir, 30);
-    let first = with(Some(correction(CUT)), Tilt::AsIs, Tilt::AsIs);
+    let first = with(Some(correction(CUT)), 0.0, 0.0);
     let second = with(
         Some(correction(
             "Filter 1: ON PK Fc 1000 Hz Gain 3.0 dB Q 1.0\nFilter 2: ON PK Fc 663 Hz Gain -4.0 dB Q 2.0\n",
         )),
-        Tilt::AsIs,
-        Tilt::AsIs,
+        0.0,
+        0.0,
     );
     let played = play(
         &library,
@@ -756,8 +758,8 @@ fn the_next_song_and_a_seek_start_with_the_whole_curve() {
     let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
     write_wav(&a, RATE, &a_in);
     write_wav(&b, RATE, &b_in);
-    let bright = with(None, Tilt::AsIs, Tilt::More);
-    let deep = with(None, Tilt::More, Tilt::AsIs);
+    let bright = with(None, 0.0, 3.0);
+    let deep = with(None, 4.0, 0.0);
     // A change while A plays, then B: B is exactly B played with the new curve from its start.
     let urls = served(&[&a, &b]);
     let changed = play(
@@ -782,7 +784,7 @@ fn the_next_song_and_a_seek_start_with_the_whole_curve() {
     );
 
     // A seek while the change still waits for its glide: from the seek on, the whole curve.
-    let boost = with(Some(correction(BOOST6)), Tilt::AsIs, Tilt::AsIs);
+    let boost = with(Some(correction(BOOST6)), 0.0, 0.0);
     let song = dir.join("song.wav");
     let input = signal(RATE as usize * 20);
     write_wav(&song, RATE, &input);
@@ -818,7 +820,7 @@ fn when_repeat_one_starts_the_song_over_the_whole_curve_is_written() {
     let dir = scratch("eq-repeat");
     let song = dir.join("song.wav");
     write_wav(&song, RATE, &signal(RATE as usize * 2));
-    let boost = with(Some(correction(BOOST6)), Tilt::AsIs, Tilt::AsIs);
+    let boost = with(Some(correction(BOOST6)), 0.0, 0.0);
     let player = Player::start(&library, &Output::Silent).unwrap();
     player.set_repeat(Repeat::One);
     player.play(vec![item(1, here(&song))]).unwrap();
@@ -826,8 +828,8 @@ fn when_repeat_one_starts_the_song_over_the_whole_curve_is_written() {
         s.signal.as_ref().is_some_and(|g| g.codec.is_some()) && s.position_ms > 300
     });
     player.set_eq(boost).unwrap();
-    let at_flat = "equalizer@c0=f=441.000:t=q:w=1.4100:g=0.000";
-    let whole = "equalizer@c0=f=441.000:t=q:w=1.4100:g=6.000";
+    let at_flat = "equalizer@c0=f=441.000:t=q:w=1.410000000:g=0.000000000";
+    let whole = "equalizer@c0=f=441.000:t=q:w=1.410000000:g=6.000000000";
     assert!(
         player.filters().contains(at_flat),
         "written at flat, then glided: {}",
@@ -857,7 +859,7 @@ fn a_gapless_join_with_the_equalizer_on() {
     let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
     write_wav(&a, RATE, &input[..join * 2]);
     write_wav(&b, RATE, &input[join * 2..]);
-    let eq = with(Some(correction(CUT)), Tilt::AsIs, Tilt::AsIs);
+    let eq = with(Some(correction(CUT)), 0.0, 0.0);
     let played = play(
         &library,
         &dir.join("out.wav"),
@@ -890,8 +892,8 @@ fn a_filter_above_what_a_song_holds_is_left_out_for_it() {
         Some(correction(
             "Filter 1: ON PK Fc 16000 Hz Gain 6.0 dB Q 1.41\n",
         )),
-        Tilt::AsIs,
-        Tilt::AsIs,
+        0.0,
+        0.0,
     );
     let chain = Chain::plan(&eq, Some(rate)).unwrap();
     assert!(
@@ -930,8 +932,8 @@ fn every_rate_and_every_channel_is_filtered() {
         Some(correction(
             "Filter 1: ON PK Fc 441 Hz Gain -6.0 dB Q 1.41\nFilter 2: ON PK Fc 3000 Hz Gain 3.0 dB Q 1.0\n",
         )),
-        Tilt::More,
-        Tilt::AsIs,
+        4.0,
+        0.0,
     );
     let check = |rate: u32, hz: &[f64]| {
         let channels = hz.len();
@@ -994,7 +996,7 @@ fn a_list_the_engine_cannot_build_turns_the_equalizer_off_and_the_queue_plays_on
         }),
         ..Settings::default()
     };
-    let deep = with(None, Tilt::More, Tilt::AsIs);
+    let deep = with(None, 4.0, 0.0);
     let played = play_with(
         &library,
         &dir.join("out.wav"),
@@ -1041,7 +1043,7 @@ fn a_song_that_cannot_be_played_is_its_own_fault_and_the_equalizer_stays_on() {
     std::fs::write(&broken, b"RIFF this is not a song at all").unwrap();
     let song = dir.join("song.wav");
     write_wav(&song, RATE, &signal(RATE as usize));
-    let deep = with(None, Tilt::More, Tilt::AsIs);
+    let deep = with(None, 4.0, 0.0);
     let played = play_with(
         &library,
         &dir.join("out.wav"),
@@ -1069,7 +1071,7 @@ fn in_real_time_the_signal_says_when_the_equalizer_changes_the_samples() {
     let dir = scratch("eq-silent");
     let song = dir.join("song.wav");
     write_wav(&song, RATE, &signal(RATE as usize * 20));
-    let deep = with(None, Tilt::More, Tilt::AsIs);
+    let deep = with(None, 4.0, 0.0);
     let off = Eq {
         on: false,
         ..deep.clone()
@@ -1102,7 +1104,7 @@ fn in_real_time_the_signal_says_when_the_equalizer_changes_the_samples() {
         s.signal.as_ref().is_some_and(|g| g.equalized)
     });
     assert_eq!(on.eq.softer_db, 5.0);
-    assert_eq!(on.eq.describe.as_deref(), Some("more bass"));
+    assert_eq!(on.eq.describe.as_deref(), Some("bass +4"));
     player.set_eq(off.clone()).unwrap();
     within("not equalized", 1.5, &|s| {
         s.signal.as_ref().is_some_and(|g| !g.equalized)
@@ -1132,10 +1134,23 @@ fn each_output_keeps_its_own() {
     let Some(library) = library() else { return };
     let player = Player::start(&library, &Output::Silent).unwrap();
     let mut book = Book::default();
+    let warm = eq::built_in()[2].bands;
     book.put(
         "wasapi/{a}",
         "Headphones",
-        with(None, Tilt::More, Tilt::AsIs),
+        Eq {
+            bands: warm,
+            look: Some("warm".into()),
+            ..with(None, 4.0, 0.0)
+        },
+    );
+    book.put(
+        "wasapi/{b}",
+        "Speakers",
+        Eq {
+            on: false,
+            ..with(None, -2.0, 1.5)
+        },
     );
     player.set_equalizers(book);
     assert_eq!(player.filters(), "", "the system's choice has none");
@@ -1150,8 +1165,172 @@ fn each_output_keeps_its_own() {
         (state.eq.output.name.as_str(), state.eq.on),
         ("wasapi/{a}", true)
     );
+    assert_eq!(state.eq.bands, warm);
+    let listed: Vec<(&str, bool, bool)> = state
+        .eq
+        .outputs
+        .iter()
+        .map(|o| (o.name.as_str(), o.on, o.in_use))
+        .collect();
+    assert_eq!(
+        listed,
+        [("wasapi/{a}", true, true), ("wasapi/{b}", false, false)]
+    );
+    assert_eq!(
+        state.eq.outputs[1].describe.as_deref(),
+        Some("bass −2, treble +1.5"),
+        "an output that is off still says what it keeps"
+    );
+    // Another output's switch, from the list: kept for when it is in use, nothing heard now.
+    let before = player.filters();
+    player.set_eq_on_for("wasapi/{b}", true).unwrap();
+    assert_eq!(player.filters(), before);
+    assert!(player.equalizers().get("wasapi/{b}").on);
+    assert!(player.set_eq_on_for("wasapi/{c}", true).is_err());
+    // The one in use, from the list: as the switch.
+    player.set_eq_on_for("wasapi/{a}", false).unwrap();
+    assert_eq!(player.filters(), "");
+    player.set_eq_on_for("wasapi/{a}", true).unwrap();
+    player.set_device("wasapi/{b}").unwrap();
+    let state = player.state();
+    assert_eq!(
+        (state.eq.bands, state.eq.bass, state.eq.treble),
+        ([0.0; 10], -2.0, 1.5)
+    );
     player.set_device("auto").unwrap();
     assert_eq!(player.filters(), "", "and the system's choice none again");
     let state = player.state();
     assert!(state.eq.system_choice && !state.eq.on, "{:?}", state.eq);
+}
+
+/// `graph` as the engine's `@eq` entry, in mpv's length quoting.
+fn entry(graph: &str) -> String {
+    format!("@eq:lavfi=%{}%{graph}", graph.len())
+}
+
+#[test]
+fn the_safety_does_nothing_below_its_threshold_and_holds_an_over_under_full_scale() {
+    let Some(library) = library() else { return };
+    let dir = scratch("eq-safety");
+    // The song: 441 Hz at 0.6 (−4.4 dBFS) and 663 Hz at 0.4, so below −0.3 dBFS everywhere.
+    let input = signal(RATE as usize * 2);
+    let song = dir.join("song.wav");
+    write_wav(&song, RATE, &input);
+    let alone = entry(&format!("{},aformat@out=sample_fmts=fltp", eq::SAFETY));
+    let played = play(
+        &library,
+        &dir.join("alone.wav"),
+        &[here(&song)],
+        &|p: &Player| p.set_filters_unchecked(&alone),
+        &[],
+    );
+    assert_eq!(
+        played.format,
+        (3, 32),
+        "the safety ran: {:?}",
+        played.format
+    );
+    assert!(
+        played.out == to_floats(&input),
+        "below its threshold the safety hands on every sample exactly, with no delay and no gain"
+    );
+    // Raised 6 dB in front of it, the song goes over full scale (1.2 at its peak, +1.6 dBFS): the safety holds it
+    // under 1, a little over its threshold (20:1 above it).
+    let over = entry(&format!(
+        "volume@up=volume=2.0:precision=double,{},aformat@out=sample_fmts=fltp",
+        eq::SAFETY
+    ));
+    let played = play(
+        &library,
+        &dir.join("over.wav"),
+        &[here(&song)],
+        &|p: &Player| p.set_filters_unchecked(&over),
+        &[],
+    );
+    let top = peak(&played.out);
+    assert!(
+        (0.966..1.0).contains(&top),
+        "an over is held under full scale: the peak is {top}"
+    );
+    // The right channel's 663 Hz (0.8 after the 6 dB, under the threshold) is held down only while the left one is
+    // over: the channels are held together, so the stereo picture does not move.
+    assert!(
+        peak(
+            &played.out[1..]
+                .iter()
+                .step_by(2)
+                .copied()
+                .collect::<Vec<_>>()
+        ) < 0.8
+    );
+}
+
+#[test]
+fn looks_glide_mid_song_and_holding_to_compare_plays_it_flat_at_the_same_loudness() {
+    let Some(library) = library() else { return };
+    let dir = scratch("eq-compare");
+    let (song, input) = long_song(&dir, 40);
+    let looks = eq::built_in();
+    let vocal = Eq {
+        on: true,
+        bands: looks[4].bands,
+        look: Some("vocal".into()),
+        ..Eq::default()
+    };
+    let bass = Eq {
+        on: true,
+        bands: looks[1].bands,
+        bass: 2.0,
+        treble: -1.0,
+        look: Some("bass".into()),
+        ..Eq::default()
+    };
+    let level = bass.compare_db();
+    assert!(
+        level < -0.5,
+        "the compare level of Bass with bass +2: {level}"
+    );
+    let played = play(
+        &library,
+        &dir.join("out.wav"),
+        &[&song],
+        &|_: &Player| {},
+        &[
+            (1.0, &|p: &Player| p.set_eq(vocal.clone()).unwrap()),
+            (6.0, &|p: &Player| p.set_eq(bass.clone()).unwrap()),
+            (12.0, &|p: &Player| p.compare_eq(true).unwrap()),
+            (24.0, &|p: &Player| p.compare_eq(false).unwrap()),
+        ],
+    );
+    assert_eq!(
+        frames(&played),
+        input.len() / 2,
+        "no sample added or dropped"
+    );
+    let (step, at) = max_step(&played.out, 2, 1, frames(&played));
+    assert!(
+        step <= 1.2 * own_step(&input),
+        "the largest step is {step} at frame {at} (the song's own: {})",
+        own_step(&input)
+    );
+    assert!(peak(&played.out) < 0.9999, "no sample at full scale");
+    let base = to_floats(&input);
+    let second = RATE as usize;
+    for (c, hz) in [(0, 441.0), (1, 663.0)] {
+        // Held: every filter at 0 dB, the preamp at the compare level, so each tone is that much softer.
+        let held = level_db(&played.out, &base, 2, c, 19 * second, 23 * second);
+        assert!(
+            (held - level).abs() < 0.05,
+            "{hz} Hz while held: {held:.3}, the compare level is {level:.3}"
+        );
+        // Let go: the equalizer again.
+        let end = frames(&played);
+        let back = level_db(&played.out, &base, 2, c, end - second, end);
+        let want = expected_db(&bass, hz, RATE);
+        assert!(
+            (back - want).abs() < 0.05,
+            "{hz} Hz after letting go: {back:.3}, want {want:.3}"
+        );
+    }
+    assert!(!played.last.eq.comparing, "let go");
 }

@@ -6,7 +6,7 @@ mod common;
 
 use common::library;
 use stash_core::audio::Output;
-use stash_core::eq::{Eq, Tilt};
+use stash_core::eq::Eq;
 use stash_core::player::{Player, STANDARD_HZ, tuning_available};
 
 #[test]
@@ -36,9 +36,8 @@ fn a_tuning_asked_for_leaves_the_pitch_at_one_while_tuning_is_off() {
     // The equalizer writes and clears the list as it always did: nothing of the tuner's in it.
     let more_bass = Eq {
         on: true,
-        bass: Tilt::More,
-        treble: Tilt::AsIs,
-        correction: None,
+        bass: 4.0,
+        ..Eq::default()
     };
     player.set_eq(more_bass.clone()).unwrap();
     let whole = player.whole_filters();

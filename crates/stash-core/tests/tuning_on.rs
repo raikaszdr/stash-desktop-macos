@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::{RATE, library, read_wav, scratch, signal, write_wav};
 use stash_core::audio::{Output, TUNER};
-use stash_core::eq::{Eq, Tilt};
+use stash_core::eq::Eq;
 use stash_core::player::{Player, PlayerState, QueueItem, tuning_available};
 
 /// Turns the switch on, before anything reads it (it is read once per process). False in a release build, where the
@@ -111,9 +111,8 @@ fn with_the_switch_on_a_tuning_sets_the_pitch_as_before() {
     // Nothing playing, at 440: the equalizer's list alone, written and cleared as always.
     let more_bass = Eq {
         on: true,
-        bass: Tilt::More,
-        treble: Tilt::AsIs,
-        correction: None,
+        bass: 4.0,
+        ..Eq::default()
     };
     let off = Eq {
         on: false,

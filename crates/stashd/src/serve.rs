@@ -1506,7 +1506,11 @@ impl Core {
                 let _ = playing.set_tuning(hz);
             }
             // Each output's equalizer, before the output is chosen again (which puts that output's in place).
-            crate::equalizer::bring_back(playing, kept(crate::equalizer::SETTING));
+            crate::equalizer::bring_back(
+                playing,
+                kept(crate::equalizer::SETTING),
+                kept(crate::equalizer::SETTING_V1),
+            );
             // The output chosen last time, when it is connected; else the system's own choice, and the choice
             // holds for when it is back.
             if let Some(chosen) = kept("device").and_then(|text| chosen_device(&text))
