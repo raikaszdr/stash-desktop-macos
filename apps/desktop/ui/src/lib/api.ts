@@ -222,7 +222,8 @@ export type PlaylistFolder = { id: number; name: string; collapsed: boolean };
 
 /**
  * A play that counted. `playedAt` is when the play STARTED (epoch ms). `origin`: the name of the device of the listener's Stash it
- * was played on, for a play mirrored from another device (it shows in History and nowhere that reads this computer's own plays).
+ * was played on, for a play mirrored from another device (it shows in History and Home's "Recently played", and nowhere that reads
+ * this computer's own plays).
  */
 export type HistoryEntry = { item: LibraryItem; playedAt: number; origin?: string };
 
