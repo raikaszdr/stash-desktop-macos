@@ -26,6 +26,8 @@ export type LibraryItem = Descriptor & {
 	saved?: boolean;
 	/** The listener chose not to play it: this song ("song"), or every song of its artist ("artist"). */
 	blocked?: 'song' | 'artist';
+	/** A like's: where it was made (stash, spotify, youtube, soundcloud; `[]` in no place this app knows). Absent when unknown, which counts as made in Stash. */
+	likedOn?: string[];
 };
 
 /**

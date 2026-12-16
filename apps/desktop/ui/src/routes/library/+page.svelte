@@ -29,6 +29,7 @@
 	import TrackRow from '../../lib/ui/TrackRow.svelte';
 	import WindowRows from '../../lib/ui/WindowRows.svelte';
 	import { L, LS, ui } from '../../lib/ui/state.svelte';
+	import { FILTER_LABELS, byOrigin, filterOf, likedChips, shownFilter, type LikedFilter } from '../../lib/desktop/liked-origins';
 	import { dayLabel, songs } from '../../lib/ui/format';
 
 	/** The songs tab's list (the table or the list with covers): its Play and Shuffle. */
@@ -81,6 +82,12 @@
 	let plSort = $state<PlSort>(pick(LS.get('stash.sort.playlists'), PL_SORTS, 'created'));
 	$effect(() => LS.set('stash.sort.likes', likeSort));
 	$effect(() => LS.set('stash.sort.playlists', plSort));
+	// Where the likes were made (Stash, Spotify, YouTube, SoundCloud), as the phone's Liked page sifts them: a chip for each
+	// place with likes, the row only when two places have; remembered as the sort is.
+	let likeFrom = $state<LikedFilter>(filterOf(LS.get('stash.filter.likes')));
+	$effect(() => LS.set('stash.filter.likes', likeFrom));
+	const likeChips = $derived(likedChips(L.likes));
+	const likeShown = $derived(shownFilter(likeFrom, likeChips));
 
 	let q = $state('');
 	const needle = $derived(fold(q));
@@ -95,7 +102,7 @@
 	});
 	const likes = $derived.by(() => {
 		// On the listener's own files only, a like whose song is not on this computer is not listed.
-		const l = L.likes.filter((i) => hit(i) && (!ui.local || i.here !== false));
+		const l = byOrigin(L.likes, likeShown).filter((i) => hit(i) && (!ui.local || i.here !== false));
 		if (likeSort === 'title') return [...l].sort((a, b) => byText(a.title, b.title));
 		if (likeSort === 'artist') return [...l].sort((a, b) => byText(a.artist, b.artist) || byText(a.title, b.title));
 		if (likeSort === 'duration') return [...l].sort((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0));
@@ -268,8 +275,11 @@
 				<button type="button" class="act-ib" aria-label="Shuffle your likes" title="Shuffle" disabled={!likes.length} onclick={() => void player.shuffleAll(likes, { from: 'Your likes' })}><Icon name="shuffle" /></button>
 				<DownloadSwitch list="liked" name="Liked songs" count={L.likes.length} />
 				<button type="button" class="act-ib" aria-label="Save your likes as a playlist file" title="Save as a playlist file (.m3u8)" onclick={() => void savePlaylistFile(null)}><Icon name="ios_share" /></button>
-				<span class="lib-count">{needle ? `${likes.length} of ${songs(L.likes.length)}` : songs(L.likes.length)}</span>
+				<span class="lib-count">{needle || likeShown !== 'all' ? `${likes.length} of ${songs(L.likes.length)}` : songs(L.likes.length)}</span>
 			</div>
+			{#if likeChips.length}
+				<div class="lib-sort lib-from" role="group" aria-label="Show likes from">{#each likeChips as k (k)}<button type="button" class="chip" class:on={likeShown === k} aria-pressed={likeShown === k} onclick={() => (likeFrom = k)}>{FILTER_LABELS[k]}</button>{/each}</div>
+			{/if}
 			<div class="trk-list">
 				<!-- Thousands of likes: only the rows on screen are built. -->
 				<WindowRows items={likes} key={(it) => it.refs.lib ?? it.key}>
@@ -278,7 +288,7 @@
 					{/snippet}
 				</WindowRows>
 			</div>
-			{#if !likes.length}<p class="s-hint">Nothing in your likes matches “{q.trim()}”.</p>{/if}
+			{#if !likes.length}<p class="s-hint">{needle ? `Nothing in your likes matches “${q.trim()}”.` : `None of your ${likeShown === 'all' ? '' : `${FILTER_LABELS[likeShown]} `}likes is on this computer.`}</p>{/if}
 		{:else if L.loaded}
 			<p class="s-hint">Songs you like land here. Press the heart on any song.</p>
 		{/if}
@@ -382,4 +392,5 @@
 	.lib-find :global(.ic) { width: 18px; height: 18px; flex: none; }
 	.lib-find input { flex: 1; min-width: 0; height: 100%; border: 0; background: none; color: var(--wp-text); font: 400 14px/1 var(--font-body); outline: none; }
 	.lib-sort { display: flex; flex-wrap: wrap; gap: 6px; }
+	.lib-from { margin: 0 0 12px; }
 </style>
