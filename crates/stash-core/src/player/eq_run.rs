@@ -1,7 +1,9 @@
 //! The equalizer on its way through the engine (what it is: [`crate::eq`]). Each output keeps its own; the one in use
 //! is the output the engine says it opened, else the one chosen. Off or flat, the engine's filter list is empty, so
 //! nothing touches the samples. On, the list is `@frames` (fixed frames, for smooth glides) and `@eq` (a gliding
-//! preamp, the correction's filters, Bass, Treble, float out).
+//! preamp, the correction's filters, Bass, Treble, float out). While Tuning is available and the pitch is not 1, the
+//! engine puts its tuner in front of all this (`audio::TUNER`), and it goes in or comes out at the seams below only;
+//! what is written and read back here never holds it.
 //!
 //! While a song plays, a change is never a rebuild of the list (that clicks: measured): it glides there with commands
 //! to the running filters (`eq::transition`), in an order that never boosts past the room the preamp leaves. The list
@@ -170,9 +172,15 @@ impl EqRun {
         Chain::plan(&self.eq(chosen), self.rate)
     }
 
-    /// Writes `chain` as the engine's list: what the steps lead to is in place at once.
-    fn write(&mut self, engine: &Engine, chain: Option<Chain>) -> Result<()> {
-        engine.set_filters(chain.as_ref().map(Chain::af).as_deref())?;
+    /// Writes `chain` as the engine's list: what the steps lead to is in place at once. At a `seam` the engine's tuner
+    /// goes in or comes out too, as the pitch asks.
+    fn write(&mut self, engine: &Engine, chain: Option<Chain>, seam: bool) -> Result<()> {
+        let list = chain.as_ref().map(Chain::af);
+        if seam {
+            engine.set_filters_at_seam(list.as_deref())?;
+        } else {
+            engine.set_filters(list.as_deref())?;
+        }
         self.instance = chain.clone();
         self.live = chain.clone();
         self.target = chain;
@@ -185,22 +193,32 @@ impl EqRun {
     /// list is written as the plan says, unless it holds that already.
     pub(super) fn commit(&mut self, engine: &Engine, chosen: &str) {
         let plan = self.plan(chosen);
+        // The engine's tuner goes in or comes out at a seam, as the pitch asks, whatever the equalizer needs.
+        let retune = engine.tuner_due();
         if self.failed {
+            if retune {
+                let _ = engine.set_filters_at_seam(None);
+            }
             return;
         }
         if let Some(list) = self.forced.clone() {
-            let _ = engine.set_filters(Some(&list));
+            let _ = engine.set_filters_at_seam(Some(&list));
             return;
         }
         // An equalizer glided out leaves `@frames` in the list (it holds audio): a seam clears it.
         let lingering = plan.is_none() && !engine.filters().is_empty();
-        if plan == self.instance && plan == self.live && self.steps.is_empty() && !lingering {
+        if plan == self.instance
+            && plan == self.live
+            && self.steps.is_empty()
+            && !lingering
+            && !retune
+        {
             // The audio queued was dropped: no glide is still to be heard.
             self.target = plan;
             self.ready_at = None;
             return;
         }
-        let _ = self.write(engine, plan);
+        let _ = self.write(engine, plan, true);
     }
 
     /// The engine opens a file (its `on_preloaded` hook): its sample rate, and the list for it.
@@ -226,7 +244,8 @@ impl EqRun {
         let plan = self.plan(chosen);
         if !playing || self.failed {
             self.failed = false;
-            return self.write(engine, plan);
+            // With nothing playing it is a seam; playing without the equalizer, it is not.
+            return self.write(engine, plan, !playing);
         }
         let mut steps: VecDeque<Step> = eq::transition(self.live.as_ref(), plan.as_ref()).into();
         let heard = self.live.is_none()
@@ -381,7 +400,7 @@ impl EqRun {
         }
         if plan != self.instance || plan != self.live || !self.steps.is_empty() {
             self.failed = false;
-            let _ = self.write(engine, plan);
+            let _ = self.write(engine, plan, true);
         }
         changed
     }
