@@ -3776,14 +3776,21 @@ fn route(state: &State, request: &mut Request) -> Result<(Reply, bool)> {
             reply_json(200, json!({ "rows": crate::mirror::named_plays(&state.link, plays) }))
         }
         // `here=1`: only the artists and albums with a file on this computer (Stash run for local files only).
-        (Method::Get, "/api/artists") if param("here").as_deref() == Some("1") => reply_json(
-            200,
-            json!({ "rows": library().artists_here_at(number("offset", 0), limit(200))? }),
-        ),
-        (Method::Get, "/api/artists") => reply_json(
-            200,
-            json!({ "rows": library().artists_at(number("offset", 0), limit(200))? }),
-        ),
+        // `sort=`: the artists' order (`ArtistSort`: name, the default, songs, plays, played or added).
+        (Method::Get, "/api/artists") => {
+            let sort = match param("sort") {
+                None => stash_core::library::ArtistSort::Name,
+                Some(s) => match stash_core::library::ArtistSort::parse(&s) {
+                    Some(sort) => sort,
+                    None => return Ok((refuse(400, "sort is name, songs, plays, played or added"), false)),
+                },
+            };
+            let here = param("here").as_deref() == Some("1");
+            reply_json(
+                200,
+                json!({ "rows": library().artists_sorted_at(number("offset", 0), limit(200), sort, here)? }),
+            )
+        }
         (Method::Get, "/api/albums") if param("here").as_deref() == Some("1") => reply_json(
             200,
             json!({ "rows": library().albums_here_at(number("offset", 0), limit(120))? }),
