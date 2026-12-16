@@ -5,6 +5,7 @@
 import { fromStore, get } from 'svelte/store';
 import { blockedNow as blockedNowStore, blockedOf, library, likedKept as likedKeptStore, mode as modeStore, offline as offlineStore, player, sources as sourcesApi } from '../app';
 import { LIB_REF, songIndex } from '../identity';
+import { hearted } from '../desktop/liked-origins';
 import type { Counts, Descriptor, FollowedArtist, HistoryEntry, LibraryItem, NewRelease, Playlist, PlaylistFolder, SourceStatus } from '../api';
 import type { IconName } from './icons';
 import type { PlayerState } from '../api';
@@ -115,10 +116,11 @@ class Lib {
 	get sources() {
 		return sources.current;
 	}
-	/** The liked rows of the library: a song of the library is liked by its row (the same song can be there as two files). */
-	likedRows = $derived(new Set(likes.current.map((i) => i.refs[LIB_REF])));
-	/** The likes by `sameSong`, for a song that is no row of the library (an add-on's track): liked when the same song is. */
-	likedIndex = $derived(songIndex(likes.current.map((i) => [i, true] as const)));
+	/** The hearted rows of the library: a song of the library is hearted by its row (the same song can be there as two files).
+	 * The heart is the Stash like alone: a like made only on a service (Spotify's Liked Songs) is listed in the likes, not hearted. */
+	likedRows = $derived(new Set(likes.current.filter(hearted).map((i) => i.refs[LIB_REF])));
+	/** The hearted likes by `sameSong`, for a song that is no row of the library (an add-on's track): hearted when the same song is. */
+	likedIndex = $derived(songIndex(likes.current.filter(hearted).map((i) => [i, true] as const)));
 	isLiked(d: Descriptor & { key?: string; refs?: Record<string, string> }) {
 		const row = d.refs?.[LIB_REF];
 		return row !== undefined ? this.likedRows.has(row) : this.likedIndex.has(d);

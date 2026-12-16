@@ -3296,10 +3296,18 @@ fn lists_route(state: &State, request: &mut Request, path: &str) -> Result<Optio
         ("/api/tracks/like", _) => {
             let id = body.get("id").and_then(Value::as_i64).unwrap_or(0);
             let liked = body.get("liked").and_then(Value::as_bool).unwrap_or(true);
+            // The heart: the Stash like alone (sync-v1 §7.1 rule 8). The answer says the like as it now is: `liked` the
+            // heart, `liked_any` whether the song is still liked (made on a service too), `liked_on` where (null unknown).
             if !library.set_liked(id, liked, now)? {
                 return Ok(Some(refuse(404, "no such song")));
             }
-            answer = json!({ "id": id, "liked": liked });
+            let like = library.like_of(id)?;
+            answer = json!({
+                "id": id,
+                "liked": like.is_some_and(stash_core::liked_on::hearted),
+                "liked_any": like.is_some(),
+                "liked_on": like.flatten().map(|o| o.names()),
+            });
         }
         // A track an add-on found becomes the library's own: the row it has for that song, or a new one.
         ("/api/tracks/keep", _) => {

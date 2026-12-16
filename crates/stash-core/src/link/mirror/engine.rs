@@ -28,8 +28,8 @@ use super::clock::{Hlc, MAX_FUTURE_MS, from_the_future, hlc_recv, hlc_tick};
 use super::first::{AdoptHere, AdoptThere, account_likes_wait, adopt_playlists, combined_name, first_merge_counts};
 use super::library::{LocalPlaylist, LocalVersion};
 use super::merge::{
-    Liked, PlAction, PlMergeInput, PlRemote, PlVersion, PlayOp, PlayRec, PlaysBase, PlaysState, apply_likes, diff_likes, diff_plays,
-    local_version_at, merge_playlist, play_id, playlist_hash, same_version, version_hash,
+    LikeOver, LikeRec, Liked, Origins, PlAction, PlMergeInput, PlRemote, PlVersion, PlayOp, PlayRec, PlaysBase, PlaysState, apply_likes,
+    diff_likes, diff_plays, like_over, local_version_at, merge_playlist, play_id, playlist_hash, same_version, version_hash,
 };
 use super::record::{BasePl, BasePlays, Choice, LikesAnswer, LikesQuestion, Record, Saved};
 use super::song::MSong;
@@ -66,6 +66,10 @@ const NO_DEVICE: &str = "d_00000000";
 // The covers' part of a run (sync-v1 §12): see the file.
 #[path = "engine_covers.rs"]
 mod covers_run;
+
+// The catch-up of like origins (sync-v1 §7.1 rule 10): see the file.
+#[path = "engine_likes.rs"]
+mod likes_run;
 
 pub const OFFLINE: &str = "Can't reach your other devices right now. Mirroring tries again shortly.";
 pub const UNFINISHED: &str = "Mirroring didn't finish. It tries again shortly.";
@@ -530,11 +534,13 @@ impl<'a, H: Host> Run<'a, H> {
         self.r.map.iter().find(|(_, p)| **p == id).map(|(m, _)| m.clone())
     }
 
-    fn liked(&mut self) -> R<Vec<MSong>> {
-        Ok(self.lib(|l| l.mirror_liked())?.into_iter().map(|(_, s)| s).collect())
+    /// The songs liked here, each with where it was liked (sync-v1 §7.1: this computer decides no origin, so it sends the
+    /// ones it holds), as the diff reads them: never external.
+    fn liked(&mut self) -> R<Vec<Liked<MSong>>> {
+        Ok(self.lib(|l| l.mirror_liked_on())?.into_iter().map(|(_, s, liked_on)| Liked { s, external: false, liked_on }).collect())
     }
 
-    fn set_likes(&mut self, on: &[MSong], off: &[MSong]) -> R<()> {
+    fn set_likes(&mut self, on: &[(MSong, Option<Origins>)], off: &[MSong]) -> R<()> {
         if on.is_empty() && off.is_empty() {
             return Ok(());
         }
@@ -555,9 +561,10 @@ impl<'a, H: Host> Run<'a, H> {
                 self.r.held_removals = 0;
             }
             Ask::Release(false) => {
-                // Kept: liked here again, so nothing goes.
-                let liked: SongIndex<()> = index(&self.liked()?);
-                let keep: Vec<MSong> = self.r.base_likes.iter().filter(|b| b.on && !liked.has(&b.s)).map(|b| b.s.clone()).collect();
+                // Kept: liked here again, with the origins the space has, so nothing goes.
+                let liked: SongIndex<()> = index(&self.liked()?.into_iter().map(|l| l.s).collect::<Vec<_>>());
+                let keep: Vec<(MSong, Option<Origins>)> =
+                    self.r.base_likes.iter().filter(|b| b.on && !liked.has(&b.s)).map(|b| (b.s.clone(), b.liked_on)).collect();
                 self.set_likes(&keep, &[])?;
                 self.r.held_removals = 0;
             }
@@ -819,8 +826,8 @@ impl<'a, H: Host> Run<'a, H> {
         if !self.joined_now(Kind::Likes) || !sends(self.cfg.likes.dir) {
             return Ok(None);
         }
-        let liked: Vec<Liked<MSong>> = self.liked()?.into_iter().map(|s| Liked { s, external: false }).collect();
-        let diff = diff_likes(&self.r.base_likes, &liked, &Hlc(0, 0, self.me().to_string()));
+        let liked = self.liked()?;
+        let diff = diff_likes(&self.r.base_likes, &liked, &Hlc(0, 0, self.me().to_string()), None);
         Ok(Some(index(&diff.into_iter().map(|d| d.s).collect::<Vec<_>>())))
     }
 
@@ -839,6 +846,12 @@ impl<'a, H: Host> Run<'a, H> {
         // A record saved before covers read the log past `plCover` ops without keeping them: once, for them alone (sync-v1 §12.4).
         if self.r.covers.upto < self.r.seen {
             self.catch_up_covers()?;
+            self.save()?;
+        }
+        // A record saved before like origins were kept read the log's likes without them: once, their origins alone (sync-v1
+        // §7.1 rule 10), before the rest of the pull.
+        if self.r.likes_upto < self.r.seen {
+            self.catch_up_likes()?;
             self.save()?;
         }
         // Saved after each page applied whole (its writes to the library are done), and up to an entry that stops a page before
@@ -952,6 +965,10 @@ impl<'a, H: Host> Run<'a, H> {
         if self.r.covers.upto >= self.r.seen {
             self.r.covers.upto = self.r.covers.upto.max(e.seq);
         }
+        // Like origins the same way (sync-v1 §7.1 rule 10: `likesUpto` moves with the pull only while it is at `seen`).
+        if self.r.likes_upto >= self.r.seen {
+            self.r.likes_upto = self.r.likes_upto.max(e.seq);
+        }
         self.r.seen = e.seq;
         Ok(())
     }
@@ -997,13 +1014,16 @@ impl<'a, H: Host> Run<'a, H> {
             return Ok(());
         };
         let was_deleted: Vec<String> = self.r.view.playlists.iter().filter(|(_, v)| v.items.is_none()).map(|(id, _)| id.to_string()).collect();
-        self.r.view = view_from_state(&st);
+        // The view the snapshot gives, filled with the origins the view it replaces held for the same records (rule 9).
+        self.r.view = view_from_state(&st, Some(&self.r.view));
         self.come_back(&was_deleted);
         self.snapshot_covers(&st);
         self.r.covers.upto = st.upto_seq;
+        // The snapshot's likes are read with their origins here: the base and the library fill from them below (rule 4).
+        self.r.likes_upto = st.upto_seq;
         let me = self.me().to_string();
         if self.joined_now(Kind::Likes) && applies(self.cfg.likes.dir) && st.upto_seq > self.cfg.likes.since {
-            let ops: Vec<(MSong, bool, Hlc)> = st.likes.iter().map(|l| (l.s.clone(), l.on, l.at.clone())).collect();
+            let ops: Vec<LikeRec<MSong>> = st.likes.iter().map(|l| LikeRec::new(l.s.clone(), l.on, l.at.clone(), l.liked_on)).collect();
             self.apply_like_ops(&ops)?;
         }
         if self.joined_now(Kind::Plays) && applies(self.cfg.plays.dir) && st.upto_seq > self.cfg.plays.since {
@@ -1076,10 +1096,10 @@ impl<'a, H: Host> Run<'a, H> {
     /// (its plays are in the space already: they join the base, and go nowhere here).
     fn apply_to_library(&mut self, device: &str, ops: &[MirrorOp], from_phone: bool, own: bool) -> R<()> {
         if self.joined_now(Kind::Likes) && applies(self.cfg.likes.dir) {
-            let likes: Vec<(MSong, bool, Hlc)> = ops
+            let likes: Vec<LikeRec<MSong>> = ops
                 .iter()
                 .filter_map(|o| match o {
-                    MirrorOp::Like { s, on, at } => Some((s.clone(), *on, at.clone())),
+                    MirrorOp::Like { s, on, at, liked_on } => Some(LikeRec::new(s.clone(), *on, at.clone(), *liked_on)),
                     _ => None,
                 })
                 .collect();
@@ -1150,39 +1170,71 @@ impl<'a, H: Host> Run<'a, H> {
         Ok(())
     }
 
-    /// Remote like ops: the base takes the newer stamp; the library follows (each record's own song), except songs changed here
-    /// and not sent yet.
-    fn apply_like_ops(&mut self, ops: &[(MSong, bool, Hlc)]) -> R<()> {
+    /// Remote like ops (sync-v1 §7.1 rule 4): the base takes the newer stamp, on and origins together; the library follows
+    /// (each record's own song, with the record's origins in place of its own: rule 8). A record of the same stamp read
+    /// again fills the base's unknown origins, and the library's where it holds that song's like unknown. Songs changed here
+    /// and not sent yet are left as they are here.
+    fn apply_like_ops(&mut self, ops: &[LikeRec<MSong>]) -> R<()> {
         let mut recs = self.r.base_likes.clone();
         let mut idx: SongIndex<usize> = SongIndex::new();
         for (i, x) in recs.iter().enumerate() {
             idx.add(&x.s, i);
         }
         let mut touched: Vec<usize> = Vec::new();
+        let mut filled: Vec<usize> = Vec::new();
         let mut seen = HashSet::new();
-        for (s, on, at) in ops {
-            let i = match idx.find(s).copied() {
+        for op in ops {
+            let liked_on = if op.on { op.liked_on } else { None };
+            let i = match idx.find(&op.s).copied() {
                 None => {
                     let i = recs.len();
-                    idx.add(s, i);
-                    recs.push(super::merge::LikeRec { s: s.clone(), on: *on, at: at.clone() });
+                    idx.add(&op.s, i);
+                    recs.push(LikeRec::new(op.s.clone(), op.on, op.at.clone(), liked_on));
                     i
                 }
-                Some(i) if *at > recs[i].at => {
-                    recs[i] = super::merge::LikeRec { s: recs[i].s.clone(), on: *on, at: at.clone() };
-                    i
-                }
-                Some(_) => continue,
+                Some(i) => match like_over((&recs[i].at, recs[i].on, recs[i].liked_on), (&op.at, op.on, liked_on)) {
+                    LikeOver::Replace => {
+                        recs[i] = LikeRec::new(recs[i].s.clone(), op.on, op.at.clone(), liked_on);
+                        i
+                    }
+                    LikeOver::Fill => {
+                        recs[i].liked_on = liked_on;
+                        if !self.pending.as_ref().is_some_and(|p| p.has(&op.s)) {
+                            filled.push(i);
+                        }
+                        continue;
+                    }
+                    LikeOver::Nothing => continue,
+                },
             };
-            if !self.pending.as_ref().is_some_and(|p| p.has(s)) && seen.insert(i) {
+            if !self.pending.as_ref().is_some_and(|p| p.has(&op.s)) && seen.insert(i) {
                 touched.push(i);
             }
         }
-        let on: Vec<MSong> = touched.iter().filter(|i| recs[**i].on).map(|i| recs[*i].s.clone()).collect();
+        let on: Vec<(MSong, Option<Origins>)> =
+            touched.iter().filter(|i| recs[**i].on).map(|i| (recs[*i].s.clone(), recs[*i].liked_on)).collect();
         let off: Vec<MSong> = touched.iter().filter(|i| !recs[**i].on).map(|i| recs[*i].s.clone()).collect();
         // The library first: the base says these are applied only once they are (else the next diff sends the opposite).
         self.set_likes(&on, &off)?;
+        // A record replaced later in the same ops is the library's as replaced: a fill of it no longer stands.
+        let fills: Vec<(MSong, Origins)> = filled
+            .iter()
+            .filter(|i| !seen.contains(*i))
+            .filter_map(|i| Some((recs[*i].s.clone(), recs[*i].liked_on?)))
+            .collect();
+        self.fill_likes_here(&fills)?;
         self.r.base_likes = recs;
+        Ok(())
+    }
+
+    /// Origins filled in (rules 4 and 10): the library's likes of these songs whose origins are unknown take them.
+    fn fill_likes_here(&mut self, fills: &[(MSong, Origins)]) -> R<()> {
+        if fills.is_empty() {
+            return Ok(());
+        }
+        if self.lib(|l| l.mirror_fill_likes(fills))? > 0 {
+            self.h.wrote();
+        }
         Ok(())
     }
 
@@ -1473,8 +1525,10 @@ impl<'a, H: Host> Run<'a, H> {
             self.r.question = None;
             return Ok(());
         }
-        let there: Vec<MSong> = view.likes.iter().filter(|l| l.on).map(|l| l.s.clone()).collect();
-        let here = self.liked()?;
+        let there_on: Vec<(MSong, Option<Origins>)> = view.likes.iter().filter(|l| l.on).map(|l| (l.s.clone(), l.liked_on)).collect();
+        let there: Vec<MSong> = there_on.iter().map(|(s, _)| s.clone()).collect();
+        let here_on = self.liked()?;
+        let here: Vec<MSong> = here_on.iter().map(|l| l.s.clone()).collect();
         let n = first_merge_counts(&here, &there);
         // An answer applies only while the counts the listener saw still hold; else ask again with the new ones.
         let answer = self.r.answer.clone().filter(|a| a.since == kc.since && a.here == n.a && a.there == n.b && a.both == n.both);
@@ -1508,20 +1562,54 @@ impl<'a, H: Host> Run<'a, H> {
             });
             return Ok(());
         };
-        let here_idx = index(&here);
+        let mut here_idx: SongIndex<usize> = SongIndex::new();
+        for (i, s) in here.iter().enumerate() {
+            here_idx.add(s, i);
+        }
         let there_idx = index(&there);
-        let taken: Vec<MSong> = there.iter().filter(|s| !here_idx.has(*s)).cloned().collect();
+        let taken: Vec<(MSong, Option<Origins>)> = there_on.iter().filter(|(s, _)| !here_idx.has(s)).cloned().collect();
+        // A song both sides hold (sync-v1 §7.1 rule 8): Combine gives it both sides' origins when both are known (else it keeps
+        // its own); Use theirs gives it the space's.
+        let both = |theirs: bool| -> Vec<(MSong, Option<Origins>)> {
+            let mut done = HashSet::new();
+            let mut out = Vec::new();
+            for (s, there_o) in &there_on {
+                let Some(i) = here_idx.find(s).copied() else { continue };
+                if !done.insert(i) {
+                    continue;
+                }
+                let here_o = here_on[i].liked_on;
+                let now = if theirs {
+                    *there_o
+                } else {
+                    match (here_o, there_o) {
+                        (Some(h), Some(t)) => Some(h.with(*t)),
+                        _ => here_o,
+                    }
+                };
+                if now != here_o {
+                    out.push((here_on[i].s.clone(), now));
+                }
+            }
+            out
+        };
         match choice {
-            Choice::Combine => self.set_likes(&taken, &[])?,
+            Choice::Combine => {
+                let mut on = taken;
+                on.extend(both(false));
+                self.set_likes(&on, &[])?
+            }
             Choice::Theirs => {
+                let mut on = taken;
+                on.extend(both(true));
                 let gone: Vec<MSong> = here.iter().filter(|s| !there_idx.has(*s)).cloned().collect();
-                self.set_likes(&taken, &gone)?
+                self.set_likes(&on, &gone)?
             }
             // The library stays; the diff sends this computer's likes and an unlike for each extra there. Confirmed by the
             // listener, so the mass-removal hold doesn't catch it.
             Choice::Mine => self.allow_removals = true,
         }
-        self.r.base_likes = view.likes.iter().map(|l| super::merge::LikeRec { s: l.s.clone(), on: l.on, at: l.at.clone() }).collect();
+        self.r.base_likes = view.likes.iter().map(|l| LikeRec::new(l.s.clone(), l.on, l.at.clone(), l.liked_on)).collect();
         self.joined_kind(Kind::Likes);
         self.r.question = None;
         self.r.answer = None;
@@ -1617,8 +1705,9 @@ impl<'a, H: Host> Run<'a, H> {
         let mut ops: Vec<MirrorOp> = Vec::new();
         let mut pl_bases: BTreeMap<String, BasePl> = BTreeMap::new();
         if self.joined_now(Kind::Likes) && sends(self.cfg.likes.dir) {
-            let liked: Vec<Liked<MSong>> = self.liked()?.into_iter().map(|s| Liked { s, external: false }).collect();
-            let mut like_ops = diff_likes(&self.r.base_likes, &liked, &at);
+            // This computer decides no origin (no `owns`): it sends the origins it holds (sync-v1 §7.1 rules 6 and 8).
+            let liked = self.liked()?;
+            let mut like_ops = diff_likes(&self.r.base_likes, &liked, &at, None);
             // One run that would remove a big part of the likes is held for the listener to confirm.
             let offs = like_ops.iter().filter(|o| !o.on).count();
             let on_count = self.r.base_likes.iter().filter(|b| b.on).count();
@@ -1628,7 +1717,7 @@ impl<'a, H: Host> Run<'a, H> {
             } else {
                 self.r.held_removals = 0;
             }
-            ops.extend(like_ops.into_iter().map(|o| MirrorOp::Like { s: o.s, on: o.on, at: o.at }));
+            ops.extend(like_ops.into_iter().map(|o| MirrorOp::Like { s: o.s, on: o.on, at: o.at, liked_on: o.liked_on }));
         }
         let mut own_here: Option<HashSet<String>> = None;
         if self.joined_now(Kind::Plays) && sends(self.cfg.plays.dir) {
@@ -1801,10 +1890,10 @@ impl<'a, H: Host> Run<'a, H> {
 
     /// The base moves by a batch that is in.
     fn landed(&mut self, batch: &[MirrorOp], pl_bases: &BTreeMap<String, BasePl>) {
-        let likes: Vec<super::merge::LikeRec<MSong>> = batch
+        let likes: Vec<LikeRec<MSong>> = batch
             .iter()
             .filter_map(|o| match o {
-                MirrorOp::Like { s, on, at } => Some(super::merge::LikeRec { s: s.clone(), on: *on, at: at.clone() }),
+                MirrorOp::Like { s, on, at, liked_on } => Some(LikeRec::new(s.clone(), *on, at.clone(), *liked_on)),
                 _ => None,
             })
             .collect();

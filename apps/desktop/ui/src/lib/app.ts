@@ -6,6 +6,7 @@
  * Nothing here plays audio or stores anything.
  */
 import { loadMixes } from './desktop/mixes.svelte';
+import { hearted } from './desktop/liked-origins';
 import { get, writable, type Readable } from 'svelte/store';
 import * as core from './core';
 import { Refused, said } from './core';
@@ -88,6 +89,7 @@ export function itemOfRow(r: core.TrackRow): LibraryItem {
 	if (r.here === false) item.here = false;
 	if (r.origin === 'file') item.saved = true;
 	if (r.blocked) item.blocked = r.blocked;
+	if (r.liked_on) item.likedOn = r.liked_on;
 	fromRow.set(r, item);
 	remember(r.id, item, r.bit_depth ?? null);
 	return item;
@@ -786,6 +788,12 @@ function relisted(): void {
 
 const HISTORY_MAX = 500;
 
+/** A like as the core says it now: where it was made (`null` unknown). */
+function withOrigins(item: LibraryItem, on: string[] | null | undefined): LibraryItem {
+	const { likedOn: _, ...rest } = item;
+	return on ? { ...rest, likedOn: on } : rest;
+}
+
 async function loadLikes(): Promise<void> {
 	likes.set((await allPages((o, l) => core.likedAt(o, l))).map(itemOfRow));
 }
@@ -988,8 +996,9 @@ const library: LibraryAPI = {
 			change(async () => {
 				const id = await rowOf(item);
 				const c = await core.likeTrack(id, true);
-				const mine: LibraryItem = { ...item, refs: { ...item.refs, [LIB_REF]: String(id) } };
-				likes.update((l) => [mine, ...l.filter((x) => libIdOf(x) !== id)]);
+				// The heart adds the Stash like; a like already here (made on a service) keeps its place in the list.
+				const mine: LibraryItem = withOrigins({ ...item, refs: { ...item.refs, [LIB_REF]: String(id) } }, c.liked_on);
+				likes.update((l) => (l.some((x) => libIdOf(x) === id) ? l.map((x) => (libIdOf(x) === id ? withOrigins(x, c.liked_on) : x)) : [mine, ...l]));
 				await took(c);
 				// The list here and the core's count disagree (liked from somewhere else meanwhile): the list is read again.
 				if (get(likes).length !== c.counts.liked) await loadLikes();
@@ -998,10 +1007,12 @@ const library: LibraryAPI = {
 	unlike: (item) =>
 		quiet(
 			change(async () => {
-				const id = libIdOf(item) ?? libIdOf(get(likes).find((x) => sameSong(x, item)) ?? { refs: {} });
+				const l = get(likes);
+				const id = libIdOf(item) ?? libIdOf(l.find((x) => hearted(x) && sameSong(x, item)) ?? l.find((x) => sameSong(x, item)) ?? { refs: {} });
 				if (id === null) return;
 				const c = await core.likeTrack(id, false);
-				likes.update((l) => l.filter((x) => libIdOf(x) !== id));
+				// The heart takes back the Stash like alone: a song liked on a service too stays in the list, under it.
+				likes.update((l) => (c.liked_any ? l.map((x) => (libIdOf(x) === id ? withOrigins(x, c.liked_on) : x)) : l.filter((x) => libIdOf(x) !== id)));
 				await took(c);
 				if (get(likes).length !== c.counts.liked) await loadLikes();
 			})

@@ -76,6 +76,8 @@ pub struct TrackRow {
     pub origin: String,
     /// The row's place in the title order: hand it back to [`Library::tracks_after`] for the next page.
     pub sort_key: String,
+    /// The heart: liked in Stash (sync-v1 §7.1 rule 8), or liked with its origins unknown (counted as made in Stash). A
+    /// song liked only on a service is liked (`liked_at_ms`, the Liked page) but not hearted.
     pub liked: bool,
     /// A cover on the web, when one is known.
     pub art: Option<String>,
@@ -86,6 +88,10 @@ pub struct TrackRow {
     /// When it was liked: set in the liked list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub liked_at_ms: Option<i64>,
+    /// Where it was liked (of [`crate::liked_on::Origins::NAMES`], in that order; empty when liked in no place this build
+    /// knows): set for a like whose origins are known, left out for one not liked or whose origins are unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub liked_on: Option<Vec<&'static str>>,
     /// It plays with no connection: a file that is here (the listener's own, or a song saved), or a song kept as it
     /// was played.
     pub here: bool,
@@ -248,20 +254,32 @@ macro_rules! here {
 }
 pub(crate) use here;
 
+/// Whether a track is hearted (sync-v1 §7.1 rule 8): liked, and made in Stash or with origins unknown (`tracks.liked_on`
+/// NULL counts as made in Stash). A like made only on a service is not.
+macro_rules! hearted {
+    () => {
+        "(t.liked_at_ms IS NOT NULL AND (t.liked_on IS NULL OR (t.liked_on & 1) = 1))"
+    };
+}
+pub(crate) use hearted;
+
 /// The most songs a search for albums or artists looks through. A query broad enough to pass it ("a") is answered
 /// from the first that many matches, which is still more albums and artists than a row of results shows.
 const FOUND_CAP: usize = 20_000;
 
 pub(crate) const TRACK_COLUMNS: &str = concat!(
-    "t.id, t.title, a.name, al.title, t.duration_ms, t.codec, t.sample_rate, t.bit_depth, t.origin, t.sort_key, t.liked_at_ms IS NOT NULL, ",
+    "t.id, t.title, a.name, al.title, t.duration_ms, t.codec, t.sample_rate, t.bit_depth, t.origin, t.sort_key, ",
+    hearted!(),
+    ", ",
     art!(),
     ", t.album_id, t.artist_id, t.added_at * 1000, t.isrc, t.liked_at_ms, ",
     here!(),
     ", ",
-    crate::blocks::blocked_kind!()
+    crate::blocks::blocked_kind!(),
+    ", CASE WHEN t.liked_at_ms IS NOT NULL THEN t.liked_on END"
 );
 /// How many columns [`TRACK_COLUMNS`] has: a column a query adds after them is read from this place on.
-pub(crate) const TRACK_COLUMN_COUNT: usize = 19;
+pub(crate) const TRACK_COLUMN_COUNT: usize = 20;
 pub(crate) const ALBUM_COLUMNS: &str = concat!(
     "al.id, al.title, a.name, al.artist_id, al.year,
     (SELECT COUNT(*) FROM tracks t WHERE t.album_id = al.id),
@@ -378,6 +396,7 @@ pub(crate) fn track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
         liked_at_ms: r.get(16)?,
         here: r.get(17)?,
         blocked: r.get(18)?,
+        liked_on: r.get::<_, Option<i64>>(19)?.map(|bits| crate::liked_on::Origins::from_bits(bits).names()),
         played_at_ms: None,
     })
 }

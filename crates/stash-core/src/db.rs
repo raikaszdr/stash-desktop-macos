@@ -6,7 +6,7 @@ use crate::{Error, Result};
 
 /// The schema this build writes. A database with a higher number was written by a newer build and is refused:
 /// a library is never opened by code that does not know its shape.
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 
 /// How many safety copies (`<name>.before-v*.db`) are kept beside a library: the newest ones. Each migration of an existing
 /// library makes one, since a library at a newer version is refused by a build that doesn't know it.
@@ -579,6 +579,14 @@ const V31: &str = "
     );
 ";
 
+/// Version 32: where each like was made (`tracks.liked_on`, sync-v1 §7.1 `likedOn`), as [`crate::liked_on::Origins::bits`]:
+/// stash 1, spotify 2, youtube 4, soundcloud 8. On a liked track NULL is unknown (a like from before this version, or from a
+/// writer that does not say: counted as made in Stash) and 0 is liked in no place this build knows (`[]`); a track not
+/// liked keeps NULL. Every like kept before keeps its time and reads as unknown.
+const V32: &str = "
+    ALTER TABLE tracks ADD COLUMN liked_on INTEGER;
+";
+
 /// Every stored identity key worked out again with [`crate::identity::fold`] as it now is (the web player's, step for step):
 /// each song's `words_key`, and each blocked song's and artist's key. A rare title keys differently than with the fold before
 /// (a featuring credit glued to what follows it, a symbol that isn't a letter), and a key a reader can no longer find is a
@@ -916,6 +924,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction()?;
         tx.execute_batch(V31)?;
         tx.pragma_update(None, "user_version", 31)?;
+        tx.commit()?;
+    }
+    if found < 32 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V32)?;
+        tx.pragma_update(None, "user_version", 32)?;
         tx.commit()?;
     }
     Ok(())

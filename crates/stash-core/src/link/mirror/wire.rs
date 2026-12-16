@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::clock::Hlc;
 use super::first::{MAX_PLAYLIST_NAME, cut_units};
-use super::merge::Follow;
+use super::merge::{Follow, Origins};
 use super::song::{MSong, safe_int, song_in, song_out};
 use crate::identity::js_space;
 
@@ -198,7 +198,8 @@ pub struct CoverIn {
 /// One op of a `stash-mirror-ops` batch (sync-v1 §5.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirrorOp {
-    Like { s: MSong, on: bool, at: Hlc },
+    /// `liked_on`: where it was made (sync-v1 §7.1), read and written only on a like that is on; `None` unknown.
+    Like { s: MSong, on: bool, at: Hlc, liked_on: Option<Origins> },
     Play { s: MSong, played_at: i64 },
     ClearPlays { before: i64, at: Hlc, all: bool },
     Pl(PlOp),
@@ -225,6 +226,8 @@ pub struct StateLike {
     pub s: MSong,
     pub on: bool,
     pub at: Hlc,
+    /// As [`MirrorOp::Like`]'s.
+    pub liked_on: Option<Origins>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,6 +433,18 @@ pub fn cover_json(c: &Option<CoverRef>) -> Value {
     c.as_ref().map_or(Value::Null, cover_ref_json)
 }
 
+/// A like's `likedOn` as read (sync-v1 §7.1 rule 2: [`Origins::read`]), only on one that is on (ignored on an unlike).
+pub fn liked_on_in(o: &Map<String, Value>, on: bool) -> Option<Origins> {
+    if on { Origins::read(o.get("likedOn")) } else { None }
+}
+
+/// Writes a like's `likedOn` (rule 3): when it is known, `[]` too, and only on one that is on.
+pub fn liked_on_out(r: &mut Value, on: bool, liked_on: Option<Origins>) {
+    if on && let Some(o) = liked_on {
+        r["likedOn"] = o.json();
+    }
+}
+
 fn read_op(v: &Value, now: i64) -> Option<MirrorOp> {
     let o = v.as_object()?;
     match str_of(o, "t")? {
@@ -437,7 +452,8 @@ fn read_op(v: &Value, now: i64) -> Option<MirrorOp> {
             let s = song_in(o.get("s")?, now)?;
             let at = read_hlc(o.get("at"))?;
             let on = o.get("on")?.as_bool()?;
-            Some(MirrorOp::Like { s, on, at })
+            let liked_on = liked_on_in(o, on);
+            Some(MirrorOp::Like { s, on, at, liked_on })
         }
         "play" => {
             let s = song_in(o.get("s")?, now)?;
@@ -493,7 +509,11 @@ fn items_json(items: &Option<Vec<MSong>>) -> Value {
 
 pub fn op_json(o: &MirrorOp) -> Value {
     match o {
-        MirrorOp::Like { s, on, at } => json!({ "t": "like", "s": song_out(s), "on": on, "at": hlc_json(at) }),
+        MirrorOp::Like { s, on, at, liked_on } => {
+            let mut r = json!({ "t": "like", "s": song_out(s), "on": on, "at": hlc_json(at) });
+            liked_on_out(&mut r, *on, *liked_on);
+            r
+        }
         MirrorOp::Play { s, played_at } => json!({ "t": "play", "s": song_out(s), "playedAt": played_at }),
         MirrorOp::ClearPlays { before, at, all } => {
             let mut r = json!({ "t": "clearPlays", "before": before, "at": hlc_json(at) });
@@ -545,7 +565,7 @@ pub fn read_state(doc: &Value, now: i64) -> Result<MirrorState> {
         if let (Some(s), Some(at), Some(on)) =
             (o.get("s").and_then(|s| song_in(s, now)), read_hlc(o.get("at")), o.get("on").and_then(Value::as_bool))
         {
-            st.likes.push(StateLike { s, on, at });
+            st.likes.push(StateLike { s, on, at, liked_on: liked_on_in(o, on) });
         }
     }
     for x in list("plays") {
@@ -599,7 +619,15 @@ pub fn read_state(doc: &Value, now: i64) -> Result<MirrorState> {
 }
 
 pub fn state_doc(st: &MirrorState) -> Value {
-    let likes: Vec<Value> = st.likes.iter().map(|l| json!({ "s": song_out(&l.s), "on": l.on, "at": hlc_json(&l.at) })).collect();
+    let likes: Vec<Value> = st
+        .likes
+        .iter()
+        .map(|l| {
+            let mut r = json!({ "s": song_out(&l.s), "on": l.on, "at": hlc_json(&l.at) });
+            liked_on_out(&mut r, l.on, l.liked_on);
+            r
+        })
+        .collect();
     let plays: Vec<Value> =
         st.plays.iter().map(|p| json!({ "s": song_out(&p.s), "playedAt": p.played_at, "device": p.device })).collect();
     let playlists: Vec<Value> = st

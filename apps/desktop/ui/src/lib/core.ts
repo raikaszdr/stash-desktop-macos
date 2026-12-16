@@ -96,7 +96,10 @@ export type TrackRow = {
 	/** "described": a song known by its description (imported); it plays through the add-ons. */
 	origin: 'file' | 'addon' | 'described';
 	sort_key: string;
+	/** The heart: liked in Stash, or liked with its origins unknown (counted as made in Stash). A like made only on a service is not. */
 	liked: boolean;
+	/** A liked song's: where its like was made (of stash, spotify, youtube, soundcloud; `[]` in no place this app knows). Absent when unknown or not liked. */
+	liked_on?: string[];
 	art: string | null;
 	album_id: number | null;
 	artist_id: number;
@@ -327,7 +330,19 @@ export const credits = (names: string[]) => post<{ credits: Record<string, Credi
 
 /** The core's answer to a change the listener made: the playlists and the counts as they now are. */
 /** `edits`: the core's count of changes to the likes and the playlists, this one included. */
-export type Changed = { playlists: PlaylistRow[]; counts: Counts; folders?: FolderRow[]; id?: number; liked?: boolean; added?: number; done?: boolean; edits?: number };
+export type Changed = {
+	playlists: PlaylistRow[];
+	counts: Counts;
+	folders?: FolderRow[];
+	id?: number;
+	/** After a heart: the heart, whether the song is still liked (made on a service too), and where (null unknown). */
+	liked?: boolean;
+	liked_any?: boolean;
+	liked_on?: string[] | null;
+	added?: number;
+	done?: boolean;
+	edits?: number;
+};
 
 /** Likes a song of the library, or takes the like back. */
 export const likeTrack = (id: number, liked: boolean) => post<Changed>('/api/tracks/like', { id, liked });

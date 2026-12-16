@@ -25,6 +25,7 @@ use stash_core::Library;
 use stash_core::identity::{isrcs_agree, words_key};
 use stash_core::import::web_library::{self, FromPhone};
 use stash_core::import::{Incoming, Playlist, Song};
+use stash_core::liked_on::{Origins, counts_as};
 use stash_core::phone::PhoneFile;
 
 use super::{Board, Choice, Ctx, Folder, List, Offer, Offered, as_song, in_library};
@@ -213,7 +214,7 @@ impl LeftOut {
                 let left: Vec<String> = web_library::LIKED_ON
                     .into_iter()
                     .filter(|service| !on.contains(service))
-                    .filter(|service| from.liked_on.iter().any(|made| made_on(made).contains(service)))
+                    .filter(|service| from.library.likes.iter().any(|(_, _, made)| made_on(*made).contains(service)))
                     .map(String::from)
                     .collect();
                 (left, false)
@@ -237,12 +238,14 @@ impl LeftOut {
         }
     }
 
-    /// Whether a like made on `made` comes in: one of the services it was made on was not left out.
-    fn like(&self, made: &[&'static str]) -> bool {
+    /// Whether a like made on `made` comes in: none is left out, or one of the services it was made on was not (a like made
+    /// in no place this computer knows comes in only when none is left out).
+    fn like(&self, made: Option<Origins>) -> bool {
         !self.all_likes_left_out
-            && made_on(made)
-                .iter()
-                .any(|service| !self.likes_left_out.iter().any(|left| left == service))
+            && (self.likes_left_out.is_empty()
+                || made_on(made)
+                    .iter()
+                    .any(|service| !self.likes_left_out.iter().any(|left| left == service)))
     }
 
     /// Whether the likes the list marks on a send's songs come in with them: only when no like is left out, as the
@@ -252,16 +255,16 @@ impl LeftOut {
     }
 }
 
-/// Where a like was made, as the phone says (`made`): one that does not say was made in Stash.
-fn made_on<'a>(made: &'a [&'static str]) -> &'a [&'static str] {
-    if made.is_empty() { &["stash"] } else { made }
+/// Where a like was made, as the phone says (`made`, of [`web_library::LIKED_ON`]): one that does not say counts as made in
+/// Stash; one made in no place this computer knows (`[]`) is made on none of them.
+fn made_on(made: Option<Origins>) -> Vec<&'static str> {
+    counts_as(made).names()
 }
 
 /// Where the like at `at` of `from` was made, as the summary counts it: as a take counts it ([`made_on`]) when the file
 /// says where its likes were made (`says`), else nowhere (an older file's, whose likes come in all or none).
-fn made_at(from: &FromPhone, says: bool, at: usize) -> &[&'static str] {
-    let said = from.liked_on.get(at).map(Vec::as_slice).unwrap_or_default();
-    if says { made_on(said) } else { said }
+fn made_at(from: &FromPhone, says: bool, at: usize) -> Vec<&'static str> {
+    if says { made_on(from.library.likes.get(at).and_then(|l| l.2)) } else { Vec::new() }
 }
 
 /// What `POST /api/phone/take` asks of the phone's library (its `library`), when it asks: `likes` true, false, or the
@@ -398,6 +401,32 @@ impl ForTake {
     pub fn likes(&self) -> bool {
         self.kept.as_ref().is_none_or(LeftOut::list_likes)
     }
+
+    /// The likes the list marks, as this take brings them in ([`ListLikes`]).
+    pub fn list_likes(&self) -> ListLikes {
+        let mut made = HashMap::new();
+        if let Some(from) = &self.due {
+            for (song, _, o) in &from.library.likes {
+                made.entry(key_of(song)).or_insert(*o);
+            }
+        }
+        ListLikes { on: self.likes(), made }
+    }
+}
+
+/// The likes the list marks on a send's songs, as a take brings them in: whether they come in (`on`), and where each was
+/// made, as the send's library says it when it is read for this take (by the key an import knows a song by). A song it
+/// does not say of is liked with its origins unknown (sync-v1 §7.1), and a like held here already stays as it is.
+pub(super) struct ListLikes {
+    pub on: bool,
+    made: HashMap<String, Option<Origins>>,
+}
+
+impl ListLikes {
+    /// Where the like of `song` was made, when the send's library says.
+    pub fn made(&self, song: &Song) -> Option<Origins> {
+        self.made.get(&key_of(song)).copied().flatten()
+    }
 }
 
 /// What a take of the send made at `sent_at_ms` on `phone` does with the phone's library ([`ForTake`]): the library
@@ -497,17 +526,10 @@ pub(crate) struct Brought {
 /// they come in, and its playlists not left out.
 fn chosen_parts(from: &FromPhone, left_out: &LeftOut) -> Incoming {
     let library = &from.library;
-    let made = |at: usize| from.liked_on.get(at).map(Vec::as_slice).unwrap_or_default();
     Incoming {
         source: library.source,
         generator: library.generator.clone(),
-        likes: library
-            .likes
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| left_out.like(made(*at)))
-            .map(|(_, like)| like.clone())
-            .collect(),
+        likes: library.likes.iter().filter(|(_, _, made)| left_out.like(*made)).cloned().collect(),
         playlists: library
             .playlists
             .iter()
@@ -525,7 +547,7 @@ fn songs_in(incoming: &Incoming) -> impl Iterator<Item = &Song> {
     incoming
         .likes
         .iter()
-        .map(|(song, _)| song)
+        .map(|(song, ..)| song)
         .chain(incoming.playlists.iter().flat_map(|p| &p.items))
         .chain(incoming.plays.iter().map(|(song, _)| song))
 }
@@ -533,7 +555,7 @@ fn songs_in(incoming: &Incoming) -> impl Iterator<Item = &Song> {
 /// `incoming` with only its songs that are downloaded; a playlist left with none of its songs goes, unless it is to be
 /// emptied (`emptied`, by its id).
 fn only_downloaded(incoming: &mut Incoming, downloaded: &Downloaded, emptied: impl Fn(&str) -> bool) {
-    incoming.likes.retain(|(song, _)| downloaded.is(song));
+    incoming.likes.retain(|(song, ..)| downloaded.is(song));
     incoming.plays.retain(|(song, _)| downloaded.is(song));
     incoming.playlists.retain_mut(|p| {
         let had = p.items.len();
@@ -695,17 +717,17 @@ pub(super) fn summary(library: &Mutex<Library>, offer: &Offer, from: &FromPhone)
         incoming
             .likes
             .iter()
-            .map(|(song, _)| song)
+            .map(|(song, ..)| song)
             .chain(incoming.playlists.iter().flat_map(|p| &p.items)),
     );
-    let says = from.liked_on.iter().any(|made| !made.is_empty());
+    let says = incoming.likes.iter().any(|(_, _, made)| made.is_some());
     let liked_on = |service: &str| -> Vec<&Song> {
         incoming
             .likes
             .iter()
             .enumerate()
             .filter(|(at, _)| made_at(from, says, *at).contains(&service))
-            .map(|(_, (song, _))| song)
+            .map(|(_, (song, ..))| song)
             .collect()
     };
     let by: Vec<Value> = web_library::LIKED_ON
@@ -786,7 +808,7 @@ pub(super) fn summary(library: &Mutex<Library>, offer: &Offer, from: &FromPhone)
         "downloads": { "songs": songs, "bytes": bytes, "here": had },
         "likes": {
             "songs": incoming.likes.len(),
-            "downloaded": incoming.likes.iter().filter(|(s, _)| downloaded.is(s)).count(),
+            "downloaded": incoming.likes.iter().filter(|(s, ..)| downloaded.is(s)).count(),
             "by": by,
         },
         "plays": incoming.plays.len(),

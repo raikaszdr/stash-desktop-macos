@@ -149,6 +149,7 @@ pub struct TableRow {
     pub plays: u32,
     /// When its latest play on this computer started; none when it was never played here.
     pub last_played_ms: Option<i64>,
+    /// The heart: liked in Stash, or liked with its origins unknown.
     pub liked: bool,
     /// When it was liked.
     pub liked_at_ms: Option<i64>,
@@ -223,11 +224,12 @@ impl Library {
             "SELECT t.id, t.title, a.name, t.artist_id, al.title, t.album_id, t.genre, COALESCE(t.year, al.year),
                     t.track_no, t.duration_ms, t.codec, t.sample_rate, t.bit_depth, t.bitrate, t.added_at * 1000,
                     {PLAYS},
-                    t.liked_at_ms IS NOT NULL,
+                    {},
                     t.origin = 'file' AND t.missing_since IS NULL,
                     {},
                     t.liked_at_ms
              {FROM}{filter} ORDER BY {} LIMIT {} OFFSET {}",
+            crate::library::hearted!(),
             crate::library::art!(),
             by.order(down),
             limit.min(2_000),

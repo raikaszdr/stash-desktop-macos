@@ -704,15 +704,16 @@ fn take_one(
     file: &PhoneFile,
     sent: &Sent,
     watch: &Watch,
-    likes: bool,
+    likes: &library::ListLikes,
 ) -> Result<Took, String> {
     let song = as_song(sent);
     let (id, wanted, root) = in_library(ctx.library, |library| {
         let Some(&id) = library.adopt_songs(std::slice::from_ref(&song))?.first() else {
             return Ok(None);
         };
-        if sent.liked && likes {
-            library.set_liked(id, true, now_ms())?;
+        // Where it was made, as the send's library says (else unknown); a like held here keeps its own.
+        if sent.liked && likes.on {
+            library.like_from(id, likes.made(&song), now_ms())?;
         }
         Ok(Some((id, library.wants_file(id)?, crate::saving::folder(library))))
     })?
@@ -1222,7 +1223,7 @@ fn take_songs(
         .copied()
         .filter(|s| files.contains_key(&s.file))
         .collect();
-    let likes = library.likes();
+    let likes = library.list_likes();
     // How the tries before ended this send: this one carries it on.
     if let Some(earlier) = &earlier
         && let Some(finished) = finish(
@@ -1236,7 +1237,7 @@ fn take_songs(
             &mut files,
             earlier,
             last_try,
-            likes,
+            &likes,
         )
     {
         return finished;
@@ -1354,7 +1355,7 @@ fn take_songs(
             stalled: &stalled,
         };
         let at = Instant::now();
-        match take_one(ctx, current, &file, sent, &watch, likes) {
+        match take_one(ctx, current, &file, sent, &watch, &likes) {
             Ok(took) => {
                 match took {
                     Took::Taken => now.taken += 1,
@@ -1512,7 +1513,7 @@ fn take_songs(
     }
     if now.failed == 0 {
         let current = folder.as_deref().expect("a folder while taking");
-        return match end_of_take(ctx, phone, current, list, &list_file, choice, &mut files, &mut now, likes) {
+        return match end_of_take(ctx, phone, current, list, &list_file, choice, &mut files, &mut now, &likes) {
             Ok(state) => {
                 now.trying_again = state == "done" && carried_on(&now, last_try);
                 summary(&now);
@@ -1564,7 +1565,7 @@ fn end_of_take(
     choice: &Choice,
     files: &mut HashMap<String, PhoneFile>,
     now: &mut Now,
-    likes: bool,
+    likes: &library::ListLikes,
 ) -> Result<&'static str, String> {
     for name in std::mem::take(&mut now.undeleted) {
         let Some(file) = files.get(&name) else {
@@ -1654,7 +1655,7 @@ fn finish(
     files: &mut HashMap<String, PhoneFile>,
     earlier: &Now,
     last_try: bool,
-    likes: bool,
+    likes: &library::ListLikes,
 ) -> Option<Now> {
     if !here.iter().all(|s| earlier.undeleted.contains(&s.file)) {
         return None;
@@ -1784,7 +1785,7 @@ fn drop_here_already(
     folder: &dyn Folder,
     songs: &[&Sent],
     files: &mut HashMap<String, PhoneFile>,
-    likes: bool,
+    likes: &library::ListLikes,
 ) -> Result<usize, String> {
     if songs.is_empty() {
         return Ok(0);
@@ -1806,11 +1807,11 @@ fn drop_here_already(
         let Some(file) = files.get(&sent.file) else {
             continue;
         };
-        if sent.liked && likes {
+        if sent.liked && likes.on {
             // The phone sends a song no more once its copy goes, so its like comes now (found as taking it finds it).
             let liked = in_library(ctx.library, |library| {
                 if let Some(&id) = library.adopt_songs(std::slice::from_ref(song))?.first() {
-                    library.set_liked(id, true, now_ms())?;
+                    library.like_from(id, likes.made(song), now_ms())?;
                 }
                 Ok(())
             });
@@ -4764,6 +4765,9 @@ mod tests {
         // Song 0.wav (liked on Spotify and YouTube Music) only: not the one liked in Stash, nor the video, nor Far Away
         // (it says nowhere, as if liked in Stash).
         assert_eq!(liked(&here), [("Song 0.wav".to_string(), true)]);
+        // Liked where the phone says, so not hearted here.
+        let song0 = here.library.lock().unwrap().liked_at(0, 10).unwrap().into_iter().find(|r| r.title == "Song 0.wav").unwrap();
+        assert_eq!((song0.liked, song0.liked_on), (false, Some(vec!["spotify", "youtube"])));
         // Kept: the services left out of those its likes were made on, and every list (none was chosen).
         let mut left = left_out(&["stash", "youtube"], false, false, &[], false);
         let every: Vec<serde_json::Value> =
@@ -5132,5 +5136,45 @@ mod tests {
         assert_eq!(here.choose(10, &["5.wav"]), Ok(1));
         assert_eq!(here.take(&other, &mut tries).unwrap().taken, 1);
         assert_eq!(liked(&here), [("Song 5".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_song_a_phone_sends_liked_keeps_where_its_like_was_made() {
+        use stash_core::liked_on::Origins;
+        let here = Here::asking("liked-origins");
+        // Song 6 is liked here already, on Spotify alone (as a library file brought it in).
+        {
+            let mut library = here.library.lock().unwrap();
+            let six = library.adopt_songs(&[as_song(&sent(r#"{"file":"6.wav","title":"Song 6","artist":"Someone"}"#))]).unwrap()[0];
+            library.like_from(six, Some(Origins::SPOTIFY), 1).unwrap();
+        }
+        // The phone's list marks both liked; its library says Song 5 was liked on Spotify, and nothing of Song 6.
+        let mut library = library_at(10);
+        library["likes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "item": item("Song 5", "Someone", json!({})), "likedAt": 104, "liked_on": ["spotify"] }));
+        let phone = Phone::sending(
+            "Other phone",
+            10,
+            &[("5.wav", wav()), ("6.wav", wav())],
+            vec![
+                json!({ "file": "5.wav", "title": "Song 5", "artist": "Someone", "liked": true }),
+                json!({ "file": "6.wav", "title": "Song 6", "artist": "Someone", "liked": true }),
+            ],
+        );
+        phone.sends_library(library.to_string().into_bytes());
+        let mut tries = Tries::default();
+        here.take(&phone, &mut tries);
+        // Its likes chosen to come in: so the send's library is read for this take, and says where its likes were made.
+        assert_eq!(choose_with(&here, 10, Choice::All, parts(true, false, &[], false)), Ok(2));
+        assert_eq!(here.take(&phone, &mut tries).unwrap().taken, 2);
+        // Neither is a Stash like (no heart): Song 5 is liked where the send's library says, Song 6 as it was here.
+        let rows = here.library.lock().unwrap().liked_at(0, 100).unwrap();
+        let of = |title: &str| -> Vec<(bool, Option<Vec<&str>>)> {
+            rows.iter().filter(|r| r.title == title).map(|r| (r.liked, r.liked_on.clone())).collect()
+        };
+        assert_eq!(of("Song 5"), [(false, Some(vec!["spotify"]))]);
+        assert_eq!(of("Song 6"), [(false, Some(vec!["spotify"]))]);
     }
 }
