@@ -1075,7 +1075,12 @@ impl Player {
     }
 
     pub fn start_with(library: &Path, output: &Output, settings: Settings) -> Result<Self> {
-        let engine = Arc::new(Engine::start(library, output, "v")?);
+        let mut engine = Engine::start(library, output, "v")?;
+        // While Tuning is available, its own tuner goes in the filter list while the pitch is not 1 (`audio::TUNER`).
+        if tuning_available() {
+            engine.keep_tuner();
+        }
+        let engine = Arc::new(engine);
         engine.mpv().observe("playlist-pos")?;
         // Every file's equalizer goes in as the engine opens it (hooks cannot be taken back: one for the player's life).
         engine.mpv().hook_add("on_preloaded", 0)?;
@@ -1677,7 +1682,9 @@ impl Player {
         }
     }
 
-    /// Moves the track at place `from` to place `to`. The playing track goes on playing wherever it ends up.
+    /// Moves the track at place `from` to place `to`. The playing track goes on playing wherever it ends up. While
+    /// shuffled, the order shuffle off goes back to takes the move too: the track goes right after the one now before
+    /// it (moved to the top, before the one now after it), so turning shuffle off keeps it where it was put.
     pub fn move_item(&self, from: usize, to: usize) -> bool {
         let start = {
             let mut shared = self.ctx.shared.lock().unwrap();
@@ -1687,6 +1694,20 @@ impl Player {
             let current = shared.index().or(shared.starting);
             let item = shared.queue.remove(from);
             shared.queue.insert(to, item);
+            let moved = shared.queue[to].qid;
+            let before = to.checked_sub(1).map(|place| shared.queue[place].qid);
+            let after = shared.queue.get(to + 1).map(|t| t.qid);
+            if let Some(original) = shared.original.as_mut()
+                && let Some(was) = original.iter().position(|qid| *qid == moved)
+            {
+                original.remove(was);
+                let place_of = |qid: u64| original.iter().position(|q| *q == qid);
+                let at = match before {
+                    Some(qid) => place_of(qid).map(|place| place + 1),
+                    None => after.and_then(place_of),
+                };
+                original.insert(at.unwrap_or(was), moved);
+            }
             let now = current.map(|c| {
                 if c == from {
                     to
@@ -2083,6 +2104,9 @@ impl Player {
     /// Tuning: the A that songs are heard at, in Hz (`STANDARD_HZ` as recorded, 432 a little lower), within
     /// `MIN_HZ`..`MAX_HZ` (about two semitones either way) to a tenth. The speed stays where it is. Heard at once.
     /// While Tuning is not available (`tuning_available`) this does nothing: `pitch` is never written and stays 1.0.
+    /// Stash's own tuner (`audio::TUNER`) goes in or comes out at the next seam (the next song, a seek, the output
+    /// opened again), not in the middle of a song: tuned in mid-song, mpv's own tuner shifts the rest of that song;
+    /// back at 440 in mid-song, the rest of that song still passes through Stash's tuner, at a pitch of 1.
     pub fn set_tuning(&self, hz: f64) -> Result<()> {
         if !tuning_available() {
             return Ok(());
@@ -2160,10 +2184,16 @@ impl Player {
         let _ = self.ctx.engine.set_filters(Some(list));
     }
 
-    /// Tests only: the engine's filter list as it reads it back ("" for none).
+    /// Tests only: the engine's filter list as it reads it back ("" for none), without the tuner's entry.
     #[doc(hidden)]
     pub fn filters(&self) -> String {
         self.ctx.engine.filters()
+    }
+
+    /// Tests only: the engine's whole filter list as mpv holds it, the tuner's entry included ("" for none).
+    #[doc(hidden)]
+    pub fn whole_filters(&self) -> String {
+        self.ctx.engine.mpv().get("af").unwrap_or_default()
     }
 
     /// The queue from `offset` on.

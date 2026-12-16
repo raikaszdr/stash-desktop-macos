@@ -1,7 +1,9 @@
 <!-- Library › Songs as a table, the way a library manager shows a collection: a row a song, a column a tag, any column's
      heading sorts by it (again turns it round), a genre can be chosen, and the columns shown are the listener's choice.
      The rows come a page at a time from the core in the order asked (`/api/table`), so it is as quick with 100,000 songs
-     as with a hundred. A click picks a row (Ctrl and Shift pick more), a double click plays from it. -->
+     as with a hundred. A click picks a row (Ctrl and Shift pick more), a double click plays from it. With `liked`, the
+     liked songs as the same table (Library › Liked): newest like first until another column is chosen, each table's order
+     kept apart. -->
 <script lang="ts">
 	import { onMount, tick, untrack } from 'svelte';
 	import type { LibraryItem } from '../api';
@@ -18,23 +20,27 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { decadeName } from './browse';
-	import { COLUMNS, formatOf, gridOf, readColumns, type ColumnId } from './song-table';
+	import { CHOOSABLE, COLUMNS, COLUMNS_KEPT, COLUMNS_KEPT_BEFORE, columnsFor, firstDown, formatOf, gridOf, keptColumns, readSort, sortKept, type ColumnId } from './song-table';
 
-	let { query = '', here = false }: { query?: string; here?: boolean } = $props();
+	let { query = '', here = false, liked = false }: { query?: string; here?: boolean; liked?: boolean } = $props();
 
 	const ROW_HEIGHT = 36;
-	const FROM = 'Your library';
+	// Which table this is does not change while it is open (the page draws another for the other list).
+	const mine = untrack(() => liked);
+	const FROM = mine ? 'Your likes' : 'Your library';
+	const KEPT = sortKept(mine);
 
-	let sort = $state<core.TableSort>((localStorage.getItem('stash.table.sort') as core.TableSort) || 'artist');
-	let down = $state(localStorage.getItem('stash.table.down') === '1');
+	const kept = readSort(localStorage.getItem(KEPT.sort), localStorage.getItem(KEPT.down), mine);
+	let sort = $state<core.TableSort>(kept.sort);
+	let down = $state(kept.down);
 	// The genre, decade and folder shown are in the address, so Library > Genres and Folders open the table on theirs,
-	// and Back returns to what was shown.
-	const genre = $derived(page.url.searchParams.get('genre'));
+	// and Back returns to what was shown. The liked songs' table has none of them: their counts are the whole library's.
+	const genre = $derived(mine ? null : page.url.searchParams.get('genre'));
 	const decade = $derived.by(() => {
-		const d = page.url.searchParams.get('decade');
+		const d = mine ? null : page.url.searchParams.get('decade');
 		return d !== null && /^\d{4}$/.test(d) ? Number(d) : null;
 	});
-	const folder = $derived(page.url.searchParams.get('folder'));
+	const folder = $derived(mine ? null : page.url.searchParams.get('folder'));
 	function show(name: 'genre' | 'decade' | 'folder', value: string | null) {
 		const url = new URL(page.url.href);
 		if (value === null) url.searchParams.delete(name);
@@ -43,15 +49,15 @@
 		void goto(`${url.pathname}${url.search}`, { replaceState: true });
 	}
 	let decades = $state.raw<core.DecadeRow[]>([]);
-	let shown = $state<ColumnId[]>(readColumns(localStorage.getItem('stash.table.cols.2')));
+	let shown = $state<ColumnId[]>(keptColumns(localStorage.getItem(COLUMNS_KEPT), localStorage.getItem(COLUMNS_KEPT_BEFORE)));
 	let choosing = $state(false);
 	$effect(() => {
-		localStorage.setItem('stash.table.sort', sort);
-		localStorage.setItem('stash.table.down', down ? '1' : '0');
-		localStorage.setItem('stash.table.cols.2', shown.join(','));
+		localStorage.setItem(KEPT.sort, sort);
+		localStorage.setItem(KEPT.down, down ? '1' : '0');
+		localStorage.setItem(COLUMNS_KEPT, shown.join(','));
 	});
 
-	const ask = $derived<core.TableAsk>({ sort, down, q: query.trim() || undefined, genre: genre ?? undefined, here, decade: decade ?? undefined, folder: folder ?? undefined });
+	const ask = $derived<core.TableAsk>({ sort, down, q: query.trim() || undefined, genre: genre ?? undefined, here, decade: decade ?? undefined, folder: folder ?? undefined, liked: mine || undefined });
 	const askKey = $derived(JSON.stringify(ask));
 
 	let count = $state<number | null>(null);
@@ -65,10 +71,12 @@
 		scroller = document.getElementById('main');
 	});
 
-	// The count for the question asked, and the genres to choose from; read again when the library changes.
+	// The count for the question asked, and the genres to choose from; read again when the library changes (the liked
+	// songs' table also when a song is liked or no longer is).
 	$effect(() => {
 		const a = ask;
 		void L.changed;
+		if (mine) void L.likes;
 		let gone = false;
 		core.table(a, 0, 1).then(
 			(t) => {
@@ -81,18 +89,21 @@
 				if (!gone) failure = core.said(e);
 			}
 		);
-		core.genres(a.here ?? false).then(
-			(g) => {
-				if (!gone) genres = g;
-			},
-			() => {}
-		);
-		core.decades(a.here ?? false).then(
-			(d) => {
-				if (!gone) decades = d;
-			},
-			() => {}
-		);
+		// The liked songs' table offers no genre or decade to choose.
+		if (!mine) {
+			core.genres(a.here ?? false).then(
+				(g) => {
+					if (!gone) genres = g;
+				},
+				() => {}
+			);
+			core.decades(a.here ?? false).then(
+				(d) => {
+					if (!gone) decades = d;
+				},
+				() => {}
+			);
+		}
 		return () => {
 			gone = true;
 		};
@@ -100,6 +111,7 @@
 	// The library changed (tags edited, songs deleted or added): the rows on screen are read again.
 	$effect(() => {
 		void L.changed;
+		if (mine) void L.likes;
 		untrack(() => list?.refresh());
 	});
 	// While tags are still being read, look again now and then: the columns fill in without a click.
@@ -154,8 +166,7 @@
 		if (sort === id) down = !down;
 		else {
 			sort = id;
-			// Newest and most played first is what those columns are for.
-			down = id === 'added' || id === 'plays';
+			down = firstDown(id);
 		}
 	}
 	function rowClick(e: MouseEvent, r: core.TableRow, i: number) {
@@ -286,15 +297,17 @@
 	function toggleColumn(id: ColumnId) {
 		shown = shown.includes(id) ? shown.filter((c) => c !== id) : COLUMNS.filter((c) => c.id === id || shown.includes(c.id)).map((c) => c.id);
 	}
-	const columns = $derived(COLUMNS.filter((c) => c.fixed || shown.includes(c.id)));
+	const columns = $derived(columnsFor(shown, mine));
 	const grid = $derived(gridOf(columns));
 	const playingId = $derived(S.v.current?.refs?.lib);
 	const date = (ms: number) => (ms > 0 ? new Date(ms).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '');
 </script>
 
 <div class="tb-tools">
-	<button type="button" class="chip tb-pick" class:on={genre !== null} aria-haspopup="menu" title="Show one genre" onclick={(e) => genreMenu(e.currentTarget)}><span>{genre === null ? 'All genres' : genre || 'No genre'}</span><Icon name="expand_more" /></button>
-	{#if decades.some((d) => d.decade !== null)}
+	{#if !mine}
+		<button type="button" class="chip tb-pick" class:on={genre !== null} aria-haspopup="menu" title="Show one genre" onclick={(e) => genreMenu(e.currentTarget)}><span>{genre === null ? 'All genres' : genre || 'No genre'}</span><Icon name="expand_more" /></button>
+	{/if}
+	{#if !mine && decades.some((d) => d.decade !== null)}
 		<button type="button" class="chip tb-pick" class:on={decade !== null} aria-haspopup="menu" title="Show one decade" onclick={(e) => decadeMenu(e.currentTarget)}><span>{decade === null ? 'All years' : decadeName(decade)}</span><Icon name="expand_more" /></button>
 	{/if}
 	{#if folder}
@@ -308,7 +321,7 @@
 		<button type="button" class="chip" aria-haspopup="true" aria-expanded={choosing} onclick={() => (choosing = !choosing)}>Columns</button>
 		{#if choosing}
 			<div class="tb-pop" role="group" aria-label="Columns shown">
-				{#each COLUMNS.filter((c) => !c.fixed) as c (c.id)}
+				{#each CHOOSABLE as c (c.id)}
 					<label><input type="checkbox" checked={shown.includes(c.id)} onchange={() => toggleColumn(c.id)} /> {c.name || 'Cover'}</label>
 				{/each}
 			</div>
@@ -321,12 +334,14 @@
 {:else if count === 0}
 	{#if query.trim() || genre !== null || decade !== null || folder}
 		<p class="s-hint">No song matches.</p>
+	{:else if mine}
+		<p class="s-hint">{here ? 'None of your likes is on this computer yet.' : 'Songs you like land here. Press the heart on any song.'}</p>
 	{:else}
 		<p class="s-hint">{here ? 'No music on this computer yet.' : 'No songs yet.'} Add the folder your music is in, and its songs show up here.</p>
 		<button type="button" class="btn ghost" onclick={() => void folders.add()}><Icon name="create_new_folder" />Add a music folder…</button>
 	{/if}
 {:else if count !== null && scroller}
-	<div class="tb" role="grid" aria-label="Songs" aria-rowcount={count} style:--tb-grid={grid} tabindex="0" data-picks="" aria-activedescendant={at !== null ? `tb-r-${at}` : undefined} bind:this={table} onkeydown={tableKey} oncontextmenu={tableMenu}>
+	<div class="tb" role="grid" aria-label={mine ? 'Liked songs' : 'Songs'} aria-rowcount={count} style:--tb-grid={grid} tabindex="0" data-picks="" aria-activedescendant={at !== null ? `tb-r-${at}` : undefined} bind:this={table} onkeydown={tableKey} oncontextmenu={tableMenu}>
 		<div class="tb-h" role="row">
 			{#each columns as c (c.id)}
 				{#if c.sort}
@@ -357,6 +372,8 @@
 							{:else if c.id === 'length'}{r.duration_ms ? mmss(r.duration_ms) : ''}
 							{:else if c.id === 'format'}{formatOf(r)}
 							{:else if c.id === 'added'}{date(r.added_at_ms)}
+							{:else if c.id === 'liked'}{date(r.liked_at_ms ?? 0)}
+							{:else if c.id === 'played'}{date(r.last_played_ms ?? 0)}
 							{:else if c.id === 'plays'}{r.plays || ''}
 							{/if}
 						</span>

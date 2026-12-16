@@ -460,6 +460,8 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 /* ----- drag handle + reordering (Up next, playlists; see ui/reorder.ts) */
 .rd-h { display: grid; place-items: center; flex: none; width: 24px; height: 32px; margin-left: -6px; border-radius: 6px; color: var(--wp-text-2); cursor: grab; touch-action: none; opacity: 0; transition: opacity 150ms, color var(--dur-short); }
 .rd-h .ic { width: 20px; height: 20px; }
+/* Up next shows its handles at all times, faintly, so dragging can be found: full on hover, on focus and while dragging (below). */
+@media (hover: hover) { .q-next .rd-h { opacity: .45; } }
 .trk-row:hover .rd-h, .q-row:hover .rd-h, .rd-h:focus-visible, .rd-active .rd-h { opacity: 1; }
 @media (hover: none) { .rd-h { opacity: .8; } }
 @media (hover: hover) and (pointer: fine) { .rd-h:hover { color: var(--wp-text); } }

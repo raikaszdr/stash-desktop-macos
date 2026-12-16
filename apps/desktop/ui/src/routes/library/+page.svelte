@@ -73,8 +73,8 @@
 	});
 
 	// Sort orders, remembered in this window per tab.
-	const LIKE_SORTS = { recent: 'Recently added', title: 'Title A–Z', artist: 'Artist A–Z', plays: 'Most played', duration: 'Duration' } as const;
-	const PL_SORTS = { created: 'Oldest first', recent: 'Recently added', name: 'Name A–Z', updated: 'Recently changed' } as const;
+	const LIKE_SORTS = { recent: 'Recently liked', title: 'Title A–Z', artist: 'Artist A–Z', plays: 'Most played', duration: 'Duration' } as const;
+	const PL_SORTS = { created: 'Oldest first', recent: 'Recently added', name: 'Name A–Z', updated: 'Recently changed', songs: 'Most songs' } as const;
 	type LikeSort = keyof typeof LIKE_SORTS;
 	type PlSort = keyof typeof PL_SORTS;
 	const pick = <T extends string>(v: string | null, all: Record<T, string>, d: T): T => (v && v in all ? (v as T) : d);
@@ -94,11 +94,32 @@
 	const hit = (i: LibraryItem) => !needle || fold(`${i.title} ${i.artist} ${i.album ?? ''}`).includes(needle);
 	const byText = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
 
-	const plays = $derived.by(() => {
-		const m = new Map<string, number>();
-		// This computer's plays: another device's never count here (they are only shown in History).
-		for (const h of L.history) if (!h.origin) m.set(h.item.key, (m.get(h.item.key) ?? 0) + 1);
-		return m;
+	/** Liked songs as a table with columns to sort by, as Songs has, or as the list with covers (the list unless chosen). */
+	let likesTable = $state(LS.get('stash.likes.view') === 'table');
+	$effect(() => LS.set('stash.likes.view', likesTable ? 'table' : 'list'));
+	/**
+	 * Most played: the likes in the order of their plays on this computer, every play counted as the table counts them (the
+	 * core's order, by song id: read when that order is chosen, and again when the likes or the plays change).
+	 */
+	let byPlays = $state.raw<Map<string, number> | null>(null);
+	$effect(() => {
+		if (tab !== 'likes' || likesTable || likeSort !== 'plays') return;
+		void L.likes;
+		void L.history;
+		let gone = false;
+		(async () => {
+			const order = new Map<string, number>();
+			for (let at = 0; ; at += 5_000) {
+				const ids = await core.tableIds({ sort: 'plays', down: true, liked: true }, at, 5_000);
+				if (gone) return;
+				ids.forEach((id, i) => order.set(String(id), at + i));
+				if (ids.length < 5_000) break;
+			}
+			byPlays = order;
+		})().catch(() => {});
+		return () => {
+			gone = true;
+		};
 	});
 	const likes = $derived.by(() => {
 		// On the listener's own files only, a like whose song is not on this computer is not listed.
@@ -106,7 +127,11 @@
 		if (likeSort === 'title') return [...l].sort((a, b) => byText(a.title, b.title));
 		if (likeSort === 'artist') return [...l].sort((a, b) => byText(a.artist, b.artist) || byText(a.title, b.title));
 		if (likeSort === 'duration') return [...l].sort((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0));
-		if (likeSort === 'plays') return [...l].sort((a, b) => (plays.get(b.key) ?? 0) - (plays.get(a.key) ?? 0));
+		if (likeSort === 'plays' && byPlays) {
+			// A like the core's order does not have yet (liked a moment ago) comes after, where it was.
+			const place = (i: LibraryItem) => byPlays?.get(i.refs.lib ?? '') ?? Number.MAX_SAFE_INTEGER;
+			return [...l].sort((a, b) => place(a) - place(b));
+		}
 		return l;
 	});
 	const playlists = $derived.by(() => {
@@ -114,6 +139,7 @@
 		if (plSort === 'name') return [...l].sort((a, b) => byText(a.name, b.name));
 		if (plSort === 'recent') return [...l].sort((a, b) => b.createdAt - a.createdAt);
 		if (plSort === 'updated') return [...l].sort((a, b) => b.updatedAt - a.updatedAt);
+		if (plSort === 'songs') return [...l].sort((a, b) => b.items.length - a.items.length || byText(a.name, b.name) || Number(a.id) - Number(b.id));
 		return l;
 	});
 	const historyAll = $derived(L.history.filter((h) => hit(h.item)));
@@ -245,7 +271,8 @@
 		<div class="lib-tools">
 			<label class="lib-find"><Icon name="search" /><input type="search" placeholder={findWord} aria-label={findWord} bind:value={q} maxlength="100" /></label>
 			{#if tab === 'likes'}
-				<div class="lib-sort" role="group" aria-label="Sort your likes">{#each Object.entries(LIKE_SORTS) as [k, v] (k)}<button type="button" class="chip" class:on={likeSort === k} aria-pressed={likeSort === k} onclick={() => (likeSort = k as LikeSort)}>{v}</button>{/each}</div>
+				<div class="lib-sort" role="group" aria-label="Show"><button type="button" class="chip" class:on={likesTable} aria-pressed={likesTable} title="Columns you can sort by: when you liked it, plays, last played and more" onclick={() => (likesTable = true)}>Table</button><button type="button" class="chip" class:on={!likesTable} aria-pressed={!likesTable} title="The list with covers" onclick={() => (likesTable = false)}>List</button></div>
+				{#if !likesTable}<div class="lib-sort" role="group" aria-label="Sort your likes">{#each Object.entries(LIKE_SORTS) as [k, v] (k)}<button type="button" class="chip" class:on={likeSort === k} aria-pressed={likeSort === k} onclick={() => (likeSort = k as LikeSort)}>{v}</button>{/each}</div>{/if}
 			{:else if tab === 'playlists'}
 				<div class="lib-sort" role="group" aria-label="Sort your playlists">{#each Object.entries(PL_SORTS) as [k, v] (k)}<button type="button" class="chip" class:on={plSort === k} aria-pressed={plSort === k} onclick={() => (plSort = k as PlSort)}>{v}</button>{/each}</div>
 			{:else if tab === 'songs' && L.counts}
@@ -269,7 +296,16 @@
 			<Songs query={measuring ? ui.q : q} here={songsHere && !measuring} bind:hereTotal bind:this={songList} />
 		{/if}
 	{:else if tab === 'likes'}
-		{#if L.likes.length}
+		{#if L.likes.length && likesTable && !measuring}
+			<!-- The table: Play and Shuffle play it in its own order and filters, as Songs' table does. -->
+			<div class="lib-actions">
+				<button type="button" class="act-play" aria-label="Play your likes" onclick={() => void songList?.playAll(false)}><Icon name="play_arrow" /></button>
+				<button type="button" class="act-ib" aria-label="Shuffle your likes" title="Shuffle" onclick={() => void songList?.playAll(true)}><Icon name="shuffle" /></button>
+				<DownloadSwitch list="liked" name="Liked songs" count={L.likes.length} />
+				<button type="button" class="act-ib" aria-label="Save your likes as a playlist file" title="Save as a playlist file (.m3u8)" onclick={() => void savePlaylistFile(null)}><Icon name="ios_share" /></button>
+			</div>
+			<SongTable liked query={q} here={ui.local} bind:this={songList} />
+		{:else if L.likes.length}
 			<div class="lib-actions">
 				<button type="button" class="act-play" aria-label="Play your likes" disabled={!likes.length} onclick={() => void player.playAll(likes, { from: 'Your likes' })}><Icon name="play_arrow" /></button>
 				<button type="button" class="act-ib" aria-label="Shuffle your likes" title="Shuffle" disabled={!likes.length} onclick={() => void player.shuffleAll(likes, { from: 'Your likes' })}><Icon name="shuffle" /></button>

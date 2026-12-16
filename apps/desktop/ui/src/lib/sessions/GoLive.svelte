@@ -8,6 +8,7 @@
 	import { client, MAX_ROOM_NAME, session } from './session.svelte';
 	import { sessionsMessage } from './client';
 	import { MAX_STATION_NAME, MAX_VIBE, type OwnStation, type StationSummary } from './rules';
+	import './sessions.css';
 
 	let { onclose }: { onclose: () => void } = $props();
 

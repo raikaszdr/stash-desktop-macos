@@ -234,20 +234,25 @@ export const fillApply = (ids: number[]) => post<EditReport>('/api/fill/apply', 
 
 // ---- The library as a table
 
-export type TableSort = 'title' | 'artist' | 'album' | 'genre' | 'year' | 'length' | 'format' | 'added' | 'plays';
-/** What the table shows and in what order: `q` filters by text, `genre` by a genre ('' = none), `here` to this computer. */
-export type TableAsk = { sort: TableSort; down: boolean; q?: string; genre?: string; here?: boolean; decade?: number; folder?: string };
+/** `played`: when it was last played on this computer; `liked`: when it was liked (the liked songs' table). */
+export type TableSort = 'title' | 'artist' | 'album' | 'genre' | 'year' | 'length' | 'format' | 'added' | 'plays' | 'played' | 'liked';
+/** What the table shows and in what order: `q` filters by text, `genre` by a genre ('' = none), `here` to this computer, `liked` to the liked songs. */
+export type TableAsk = { sort: TableSort; down: boolean; q?: string; genre?: string; here?: boolean; decade?: number; folder?: string; liked?: boolean };
 export type TableRow = {
 	id: number; title: string; artist: string; artist_id: number; album: string | null; album_id: number | null; genre: string | null; year: number | null;
 	track_no: number; duration_ms: number; codec: string | null; sample_rate: number | null; bit_depth: number | null; bitrate: number | null;
-	added_at_ms: number; plays: number; liked: boolean; here: boolean; art: string | null;
+	added_at_ms: number; plays: number; last_played_ms: number | null; liked: boolean; liked_at_ms: number | null; here: boolean; art: string | null;
 };
 export type GenreRow = { genre: string | null; songs: number };
-const tableQuery = (a: TableAsk) =>
-	`sort=${a.sort}&down=${a.down ? 1 : 0}${a.q ? `&q=${encodeURIComponent(a.q)}` : ''}${a.genre !== undefined ? `&genre=${encodeURIComponent(a.genre)}` : ''}${a.here ? '&here=1' : ''}${a.decade !== undefined ? `&decade=${a.decade}` : ''}${a.folder ? `&folder=${encodeURIComponent(a.folder)}` : ''}`;
+/** The table's question as the core's address asks it. */
+export const tableQuery = (a: TableAsk) =>
+	`sort=${a.sort}&down=${a.down ? 1 : 0}${a.q ? `&q=${encodeURIComponent(a.q)}` : ''}${a.genre !== undefined ? `&genre=${encodeURIComponent(a.genre)}` : ''}${a.here ? '&here=1' : ''}${a.decade !== undefined ? `&decade=${a.decade}` : ''}${a.folder ? `&folder=${encodeURIComponent(a.folder)}` : ''}${a.liked ? '&liked=1' : ''}`;
 /** A page of the table, how many songs there are for the question, and how many files still wait to have their tags read. */
 export const table = (a: TableAsk, offset: number, limit: number, signal?: AbortSignal) =>
 	get<{ rows: TableRow[]; count: number; waiting: number }>(`/api/table?${tableQuery(a)}&offset=${offset}&limit=${limit}`, signal);
+/** The ids of the table's songs from `offset` on, in its order (`limit` at most 5,000). */
+export const tableIds = (a: TableAsk, offset: number, limit: number) =>
+	get<{ ids: number[] }>(`/api/table/ids?${tableQuery(a)}&offset=${offset}&limit=${limit}`).then((r) => r.ids);
 export const genres = (here: boolean) => get<{ rows: GenreRow[] }>(`/api/genres${here ? '?here=1' : ''}`).then((r) => r.rows);
 export type DecadeRow = { decade: number | null; songs: number };
 export const decades = (here: boolean) => get<{ rows: DecadeRow[] }>(`/api/decades${here ? '?here=1' : ''}`).then((r) => r.rows);
@@ -309,7 +314,12 @@ export type LibraryStats = {
 };
 export const libraryStats = () => get<LibraryStats>('/api/stats');
 export const album = (id: number) => get<{ album: AlbumRow; rows: TrackRow[] }>(`/api/albums/${id}`);
-export const artistsAt = (offset: number, limit: number, signal?: AbortSignal, here = false) => rows<ArtistRow>(`/api/artists?offset=${offset}&limit=${limit}${here ? '&here=1' : ''}`, signal);
+/** Library › Artists' orders: A to Z (the default), most songs, most played, played last, added last. Plays are this computer's. */
+export type ArtistSort = 'name' | 'songs' | 'plays' | 'played' | 'added';
+/** The core's address for a page of artists in that order (A to Z asks no order: the core's own). */
+export const artistsPath = (offset: number, limit: number, here: boolean, sort: ArtistSort) =>
+	`/api/artists?offset=${offset}&limit=${limit}${here ? '&here=1' : ''}${sort === 'name' ? '' : `&sort=${sort}`}`;
+export const artistsAt = (offset: number, limit: number, signal?: AbortSignal, here = false, sort: ArtistSort = 'name') => rows<ArtistRow>(artistsPath(offset, limit, here, sort), signal);
 /** `with`: the artist's songs with others ("A & B", "B feat. A"), credited apart. */
 export const artist = (id: number) => get<{ artist: ArtistRow; rows: TrackRow[]; albums: AlbumRow[]; with?: TrackRow[] }>(`/api/artists/${id}`);
 /** One artist a credit names: `before`, `name` and `after` give the credit back as written; `id` is their artist here,

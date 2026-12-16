@@ -9,7 +9,7 @@ use crate::Result;
 use crate::library::{ALBUM_COLUMNS, ARTIST_COLUMNS, AlbumRow, ArtistRow, Library, TRACK_COLUMNS, TRACK_JOINS, TrackRow, album_row, artist_row, track_row};
 
 /// A song that is a file here.
-const HERE: &str = "t.origin = 'file' AND t.locator != '' AND t.missing_since IS NULL";
+pub(crate) const HERE: &str = "t.origin = 'file' AND t.locator != '' AND t.missing_since IS NULL";
 
 /// How much music is on this computer.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]

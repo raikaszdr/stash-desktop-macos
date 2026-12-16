@@ -247,6 +247,10 @@ function entryOf(item: LibraryItem): core.PlayEntry | null {
 	return { addon: a.addon, track: art ? { ...a.track, art } : a.track };
 }
 
+/** Whether the player can be handed the song as History hands it (`player.playItems`): a row of the library, or an add-on's track.
+ * Another device's play kept only by its description is neither: History's tap passes over it, and Home leaves it out. */
+export const playable = (item: LibraryItem): boolean => entryOf(item) !== null;
+
 /** A song neither the library's nor an add-on's (a session's song, a listener's request): told to the core by what it is. */
 function describedOf(item: LibraryItem): core.DescribedSong {
 	const song: core.DescribedSong = { title: item.title, artist: item.artist };

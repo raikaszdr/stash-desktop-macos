@@ -322,6 +322,50 @@ pub(crate) fn artist_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArtistRow> {
         art: r.get(4)?,
     })
 }
+
+/// How Library › Artists puts the artists in order ([`Library::artists_sorted_at`]). Ties go by name, then by id, so
+/// the order is the same on every read and a page never repeats or skips an artist. Plays are this computer's own
+/// (`plays`), as the table's Plays column counts them; another device's are only in History and Statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtistSort {
+    /// By name, A to Z (the name's sort key: any case, a leading "The" left out), as the list always was.
+    #[default]
+    Name,
+    /// The most songs here first.
+    Songs,
+    /// The most plays of their songs first; never played after every one played.
+    Plays,
+    /// The one whose song was played last first; never played after every one played.
+    Played,
+    /// The one whose newest song came into the library last first; one with an album's credit and no song of their own
+    /// after every one with a song.
+    Added,
+}
+
+impl ArtistSort {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "name" => Self::Name,
+            "songs" => Self::Songs,
+            "plays" => Self::Plays,
+            "played" => Self::Played,
+            "added" => Self::Added,
+            _ => return None,
+        })
+    }
+
+    /// The ORDER BY over the artist (`x`), their songs (`s`) and their plays (`pl`).
+    fn order(self) -> &'static str {
+        match self {
+            Self::Name => "x.sort_key, x.id",
+            Self::Songs => "COALESCE(s.songs, 0) DESC, x.sort_key, x.id",
+            Self::Plays => "COALESCE(pl.plays, 0) DESC, x.sort_key, x.id",
+            Self::Played => "pl.last IS NULL, pl.last DESC, x.sort_key, x.id",
+            Self::Added => "s.added IS NULL, s.added DESC, x.sort_key, x.id",
+        }
+    }
+}
+
 pub(crate) const TRACK_JOINS: &str =
     "JOIN artists a ON a.id = t.artist_id LEFT JOIN albums al ON al.id = t.album_id";
 /// The same, for the lists kept in `lists.rs` ([`TRACK_COLUMN_COUNT`] columns, read by [`track_row_for_lists`]).
@@ -1111,6 +1155,51 @@ impl Library {
             "SELECT {ARTIST_COLUMNS}
              FROM (SELECT id FROM artists ORDER BY sort_key, id LIMIT ?1 OFFSET ?2) p
              JOIN artists a ON a.id = p.id ORDER BY a.sort_key, a.id"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map(params![limit as i64, offset as i64], artist_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The page of artists at `offset` in the order asked (Library › Artists). `here`: only the artists with a file on
+    /// this computer, as [`Library::artists_here_at`] has them. By name it is [`Library::artists_at`]'s order itself.
+    /// The order is worked out in the database over every artist, and only the page's rows are read: a library of
+    /// 60,000 songs is never read whole for it.
+    pub fn artists_sorted_at(&self, offset: usize, limit: usize, sort: ArtistSort, here: bool) -> Result<Vec<ArtistRow>> {
+        if sort == ArtistSort::Name {
+            return if here { self.artists_here_at(offset, limit) } else { self.artists_at(offset, limit) };
+        }
+        // Each artist with their songs (`s`) and their songs' plays on this computer (`pl`): only what the order reads
+        // is joined. A left join, so an artist with an album's credit and no song of their own stays in the list.
+        let songs = "LEFT JOIN (SELECT artist_id AS aid, COUNT(*) AS songs, MAX(added_at) AS added
+                                FROM tracks GROUP BY artist_id) s ON s.aid = x.id";
+        let plays = "LEFT JOIN (SELECT t.artist_id AS aid, COUNT(*) AS plays, MAX(p.played_at_ms) AS last
+                                FROM plays p JOIN tracks t ON t.id = p.track_id GROUP BY t.artist_id) pl ON pl.aid = x.id";
+        let joins = match sort {
+            ArtistSort::Songs | ArtistSort::Added => songs,
+            ArtistSort::Plays | ArtistSort::Played => plays,
+            ArtistSort::Name => "",
+        };
+        // Only here: as `artists_here_at` has them (a song's artist, or the artist of an album, with a file here).
+        let only = if here {
+            format!(
+                "WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.artist_id = x.id AND {h})
+                    OR EXISTS (SELECT 1 FROM albums al JOIN tracks t ON t.album_id = al.id WHERE al.artist_id = x.id AND {h})",
+                h = crate::local::HERE
+            )
+        } else {
+            String::new()
+        };
+        // The page's place in the order (`n`) carries the order out to the rows read for it.
+        let sql = format!(
+            "SELECT {ARTIST_COLUMNS}
+             FROM (SELECT x.id, ROW_NUMBER() OVER (ORDER BY {order}) AS n
+                   FROM artists x {joins} {only}
+                   ORDER BY n LIMIT ?1 OFFSET ?2) p
+             JOIN artists a ON a.id = p.id ORDER BY p.n",
+            order = sort.order()
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt
