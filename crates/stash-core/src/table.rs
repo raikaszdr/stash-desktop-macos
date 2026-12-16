@@ -132,6 +132,7 @@ pub struct TableRow {
     pub bitrate: Option<u32>,
     pub added_at_ms: i64,
     pub plays: u32,
+    /// The heart: liked in Stash, or liked with its origins unknown.
     pub liked: bool,
     /// A file that is on this computer now.
     pub here: bool,
@@ -201,10 +202,11 @@ impl Library {
             "SELECT t.id, t.title, a.name, t.artist_id, al.title, t.album_id, t.genre, COALESCE(t.year, al.year),
                     t.track_no, t.duration_ms, t.codec, t.sample_rate, t.bit_depth, t.bitrate, t.added_at * 1000,
                     (SELECT COUNT(*) FROM plays p WHERE p.track_id = t.id) AS plays,
-                    t.liked_at_ms IS NOT NULL,
+                    {},
                     t.origin = 'file' AND t.missing_since IS NULL,
                     {}
              {FROM}{filter} ORDER BY {} LIMIT {} OFFSET {}",
+            crate::library::hearted!(),
             crate::library::art!(),
             by.order(down),
             limit.min(2_000),

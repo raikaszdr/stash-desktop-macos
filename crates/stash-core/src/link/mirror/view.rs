@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::clock::Hlc;
-use super::merge::{Follow, newest_first, play_id, playlist_hash};
+use super::merge::{Follow, LikeOver, Origins, like_over, newest_first, play_id, playlist_hash};
 use super::song::MSong;
 use super::wire::{JoinMark, Kind, MirrorConfig, MirrorOp, MirrorState, StateLike, StatePl, StatePlay};
 use crate::identity::SongIndex;
@@ -19,6 +19,8 @@ pub struct ViewLike {
     pub on: bool,
     pub at: Hlc,
     pub seq: i64,
+    /// Where it was made (sync-v1 §7.1), on one that is on; `None` unknown.
+    pub liked_on: Option<Origins>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +123,8 @@ pub fn apply_batch(view: &SpaceView, device: &str, seq: i64, ops: &[MirrorOp], f
     let mut new_plays: Vec<ViewPlay> = Vec::new();
     for op in ops {
         match op {
-            MirrorOp::Like { s, on, at } => {
+            MirrorOp::Like { s, on, at, liked_on } => {
+                let liked_on = if *on { *liked_on } else { None };
                 let idx = like_idx.get_or_insert_with(|| {
                     let mut idx = SongIndex::new();
                     for (i, r) in likes.iter().enumerate() {
@@ -132,12 +135,16 @@ pub fn apply_batch(view: &SpaceView, device: &str, seq: i64, ops: &[MirrorOp], f
                 match idx.find(s).copied() {
                     None => {
                         idx.add(s, likes.len());
-                        likes.push(ViewLike { s: s.clone(), on: *on, at: at.clone(), seq });
+                        likes.push(ViewLike { s: s.clone(), on: *on, at: at.clone(), seq, liked_on });
                     }
-                    Some(i) if *at > likes[i].at => {
-                        likes[i] = ViewLike { s: likes[i].s.clone(), on: *on, at: at.clone(), seq };
-                    }
-                    Some(_) => {}
+                    // A newer record replaces it (and its seq); the same stamp may fill its unknown origins, keeping its seq.
+                    Some(i) => match like_over((&likes[i].at, likes[i].on, likes[i].liked_on), (at, *on, liked_on)) {
+                        LikeOver::Replace => {
+                            likes[i] = ViewLike { s: likes[i].s.clone(), on: *on, at: at.clone(), seq, liked_on };
+                        }
+                        LikeOver::Fill => likes[i].liked_on = liked_on,
+                        LikeOver::Nothing => {}
+                    },
                 }
             }
             MirrorOp::Play { s, played_at } => {
@@ -195,8 +202,9 @@ pub fn apply_batch(view: &SpaceView, device: &str, seq: i64, ops: &[MirrorOp], f
     SpaceView { likes, plays, cleared_before, cleared_seq, playlists, joined }
 }
 
-/// The view a snapshot gives: every record as written at `uptoSeq`.
-pub fn view_from_state(st: &MirrorState) -> SpaceView {
+/// The view a snapshot gives: every record as written at `uptoSeq`. With the view it replaces (`prev`), a like the snapshot
+/// holds without origins takes them from the view's record of the same stamp (sync-v1 §7.1 rule 9: a fill, never more).
+pub fn view_from_state(st: &MirrorState, prev: Option<&SpaceView>) -> SpaceView {
     let mut playlists = Playlists::default();
     for p in &st.playlists {
         playlists.insert(
@@ -218,14 +226,52 @@ pub fn view_from_state(st: &MirrorState) -> SpaceView {
         .map(|p| ViewPlay { s: p.s.clone(), played_at: p.played_at, device: p.device.clone(), seq: st.upto_seq })
         .collect();
     newest_first(&mut plays, |p| p.played_at);
+    let mut likes: Vec<ViewLike> = st
+        .likes
+        .iter()
+        .map(|l| ViewLike {
+            s: l.s.clone(),
+            on: l.on,
+            at: l.at.clone(),
+            seq: st.upto_seq,
+            liked_on: if l.on { l.liked_on } else { None },
+        })
+        .collect();
+    if let Some(prev) = prev
+        && !prev.likes.is_empty()
+    {
+        fill_view_likes(&mut likes, &prev.likes);
+    }
     SpaceView {
-        likes: st.likes.iter().map(|l| ViewLike { s: l.s.clone(), on: l.on, at: l.at.clone(), seq: st.upto_seq }).collect(),
+        likes,
         plays,
         cleared_before: st.plays_cleared_before,
         cleared_seq: if st.plays_cleared_before != 0 { st.upto_seq } else { 0 },
         playlists,
         joined: st.joined.iter().map(|j| join_mark(j.kind, j.since, &j.device)).collect(),
     }
+}
+
+/// Fills `likes` from records read again (`reads`), as [`super::merge::fill_likes`] does: only a record of the same stamp,
+/// both on, whose origins are unknown, takes the read's known ones; its seq stays. The indexes filled, in fill order.
+pub fn fill_view_likes(likes: &mut [ViewLike], reads: &[ViewLike]) -> Vec<usize> {
+    let mut idx = SongIndex::new();
+    for (i, r) in likes.iter().enumerate() {
+        idx.add(&r.s, i);
+    }
+    let mut filled = Vec::new();
+    for read in reads {
+        if !read.on || read.liked_on.is_none() {
+            continue;
+        }
+        if let Some(i) = idx.find(&read.s).copied()
+            && like_over((&likes[i].at, likes[i].on, likes[i].liked_on), (&read.at, read.on, read.liked_on)) == LikeOver::Fill
+        {
+            likes[i].liked_on = read.liked_on;
+            filled.push(i);
+        }
+    }
+    filled
 }
 
 /// Leaves out what the space held of each kind from before it was last turned on (`since`).
@@ -248,7 +294,11 @@ pub fn state_of(view: &SpaceView, upto_seq: i64) -> MirrorState {
     MirrorState {
         upto_seq,
         covers: None,
-        likes: view.likes.iter().map(|l| StateLike { s: l.s.clone(), on: l.on, at: l.at.clone() }).collect(),
+        likes: view
+            .likes
+            .iter()
+            .map(|l| StateLike { s: l.s.clone(), on: l.on, at: l.at.clone(), liked_on: if l.on { l.liked_on } else { None } })
+            .collect(),
         plays: view.plays.iter().map(|p| StatePlay { s: p.s.clone(), played_at: p.played_at, device: p.device.clone() }).collect(),
         plays_cleared_before: view.cleared_before,
         playlists: view

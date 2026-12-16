@@ -24,6 +24,7 @@ pub mod identity;
 pub mod import;
 pub mod lastfm;
 pub mod library;
+pub mod liked_on;
 pub mod link;
 pub mod links;
 pub mod listenbrainz;

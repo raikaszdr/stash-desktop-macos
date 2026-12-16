@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::{ImportError, Incoming, Playlist, Song};
 use crate::identity::{clean_text, isrc};
+use crate::liked_on::Origins;
 
 /// The format's own limits.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -137,26 +138,24 @@ fn playlist(value: &Value) -> Option<Playlist> {
 
 /// Reads the file's bytes. `now_ms` stands in for a time the file leaves out.
 pub fn read(bytes: &[u8], now_ms: i64) -> Result<Incoming, ImportError> {
-    Ok(walk(&parse(bytes)?, now_ms, |_| {}, |_, _| {}))
+    Ok(walk(&parse(bytes)?, now_ms, |_, _| {}))
 }
 
-/// Where a like was made, as a phone says it: in Stash itself, or on a service it syncs with. In this order.
-pub const LIKED_ON: [&str; 4] = ["stash", "spotify", "youtube", "soundcloud"];
+/// Where a like was made, as a phone says it: in Stash itself, or on a service it syncs with. In this order (the names
+/// of [`Origins`]).
+pub const LIKED_ON: [&str; 4] = Origins::NAMES;
 /// The services a phone syncs playlists from.
 pub const FROM: [&str; 3] = ["spotify", "youtube", "soundcloud"];
 /// The kinds of list a phone says a playlist is.
 pub const KINDS: [&str; 5] = ["playlist", "album", "mix", "radio", "stash_mix"];
 
 /// The library Stash for Android sends a computer beside its songs over USB (`stash-library.json`): the same file,
-/// with more. The send it goes with (its list's `sent_at_ms`), where each like was made, which playlists the phone
-/// synced from a service, and what kind of list each is.
+/// with more. The send it goes with (its list's `sent_at_ms`), which playlists the phone synced from a service, and
+/// what kind of list each is. Where each like was made is on the like (`library.likes`), as any library file's.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FromPhone {
     pub library: Incoming,
     pub sent_at_ms: Option<i64>,
-    /// For each of `library.likes`, in its order: where it was made (of [`LIKED_ON`], in that order). None said for a
-    /// like of an older file.
-    pub liked_on: Vec<Vec<&'static str>>,
     /// By playlist (its `external_id`): the service the phone synced it from (of [`FROM`]). Its own playlists, its
     /// Stash Mixes and shared mixes have none.
     pub from: HashMap<String, &'static str>,
@@ -170,22 +169,14 @@ fn one_of(value: Option<&Value>, known: &[&'static str]) -> Option<&'static str>
     known.iter().copied().find(|k| *k == value)
 }
 
-/// Reads the library a phone sent with its songs: read as [`read`] reads the file, with its send, where each like was
-/// made, and where each of its playlists came from and what kind it is. What this does not know is left out.
+/// Reads the library a phone sent with its songs: read as [`read`] reads the file, with its send, and where each of its
+/// playlists came from and what kind it is. What this does not know is left out.
 pub fn read_from_phone(bytes: &[u8], now_ms: i64) -> Result<FromPhone, ImportError> {
     let file = parse(bytes)?;
-    let (mut liked_on, mut from, mut kind) = (Vec::new(), HashMap::new(), HashMap::new());
+    let (mut from, mut kind) = (HashMap::new(), HashMap::new());
     let library = walk(
         &file,
         now_ms,
-        |raw| {
-            let said = raw.get("liked_on").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            let on: Vec<&'static str> = LIKED_ON
-                .into_iter()
-                .filter(|service| said.iter().any(|s| s.as_str() == Some(service)))
-                .collect();
-            liked_on.push(on);
-        },
         |raw, playlist| {
             if let Some(service) = one_of(raw.get("from"), &FROM) {
                 from.insert(playlist.external_id.clone(), service);
@@ -198,7 +189,6 @@ pub fn read_from_phone(bytes: &[u8], now_ms: i64) -> Result<FromPhone, ImportErr
     Ok(FromPhone {
         library,
         sent_at_ms: file.get("sent_at_ms").and_then(Value::as_i64),
-        liked_on,
         from,
         kind,
     })
@@ -219,14 +209,10 @@ fn parse(bytes: &[u8]) -> Result<Value, ImportError> {
     Ok(file)
 }
 
-/// What the file holds. `each_like` is shown the JSON of every like kept, in order; `each_playlist` every playlist kept,
-/// beside the JSON it was read from.
-fn walk(
-    file: &Value,
-    now_ms: i64,
-    mut each_like: impl FnMut(&Value),
-    mut each_playlist: impl FnMut(&Value, &Playlist),
-) -> Incoming {
+/// What the file holds. `each_playlist` is shown every playlist kept, beside the JSON it was read from. Each like's
+/// `liked_on` (where it was made, as the phone's file and this computer's export write it) is read as a like's
+/// `likedOn` is on the wire (sync-v1 §7.1 rule 2): an array its known names, anything else unknown.
+fn walk(file: &Value, now_ms: i64, mut each_playlist: impl FnMut(&Value, &Playlist)) -> Incoming {
     let list = |name: &str| {
         file.get(name)
             .and_then(Value::as_array)
@@ -242,8 +228,7 @@ fn walk(
         let liked_at = time(like.get("likedAt"))
             .or(item.added_at_ms)
             .unwrap_or(now_ms);
-        each_like(like);
-        likes.push((item, liked_at));
+        likes.push((item, liked_at, Origins::read(like.get("liked_on"))));
     }
 
     // Two playlists with one id: the first wins.
@@ -304,7 +289,7 @@ mod tests {
         let names: Vec<&str> = sent.library.playlists.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Night drive", "Daily Mix 1", "Supermix", "Odd"]);
         // A file without where its likes were made or what kind its lists are (an older phone's): none said of either.
-        assert_eq!(sent.liked_on, [Vec::<&str>::new()]);
+        assert_eq!(sent.library.likes.iter().map(|l| l.2).collect::<Vec<_>>(), [None]);
         assert!(sent.kind.is_empty());
         // The web file has neither: no send, and no playlist from anywhere.
         let web = read_from_phone(br#"{"kind":"stash-web-library","v":1,"playlists":[{"id":"a","name":"A","items":[]}]}"#, 1).unwrap();
@@ -329,9 +314,10 @@ mod tests {
             1,
         )
         .unwrap();
-        // Unknown services dropped, each once, in their order; a like left out (no artist) has none; one whose list
-        // is not a list has none.
-        assert_eq!(sent.liked_on, [vec!["spotify", "youtube"], vec![], vec!["stash", "soundcloud"]]);
+        // Unknown services dropped, each once, in their order; a like left out (no artist) has none; one that does not
+        // say in a list is unknown.
+        let said: Vec<Option<Vec<&str>>> = sent.library.likes.iter().map(|l| l.2.map(Origins::names)).collect();
+        assert_eq!(said, [Some(vec!["spotify", "youtube"]), None, Some(vec!["stash", "soundcloud"])]);
         assert_eq!(sent.library.likes.len(), 3);
         assert_eq!(
             sent.from,

@@ -10,7 +10,7 @@ use stash_core::identity::{same_song, words_key};
 use stash_core::import::Song;
 use stash_core::link::mirror::clock::Hlc;
 use stash_core::link::mirror::library::LocalVersion;
-use stash_core::link::mirror::merge::{Follow, LikeRec, PlayRec};
+use stash_core::link::mirror::merge::{Follow, LikeRec, Origins, PlayRec};
 use stash_core::link::mirror::record::{BasePl, Choice, LikesAnswer, LikesQuestion, Record, Saved};
 use stash_core::link::mirror::song::{MSong, song_in};
 use stash_core::link::mirror::view::{ViewLike, ViewPlay, apply_batch};
@@ -89,7 +89,7 @@ fn v28_library(dir: &std::path::Path) -> PathBuf {
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.execute_batch(
         "DROP TABLE playlist_covers; DROP TABLE mirror_plays; DROP TABLE mirror_state; DROP TABLE mirror_rows; DROP INDEX playlists_mirror;
-         ALTER TABLE playlists DROP COLUMN mirror_id;
+         ALTER TABLE playlists DROP COLUMN mirror_id; ALTER TABLE tracks DROP COLUMN liked_on;
          UPDATE tracks SET words_key = 'stale|key' WHERE title = 'Two';
          UPDATE blocked SET key = 'stale|song' WHERE kind = 'song';
          UPDATE blocked SET key = 'stale artist' WHERE kind = 'artist';
@@ -109,7 +109,7 @@ fn v29_copies_the_library_first_then_works_every_stored_key_out_again() {
     // The safety copy, beside the library, as it was (version 28, its rows, its stale keys).
     let copy = stash_core::db::safety_copy_of(&db, stash_core::db::SCHEMA_VERSION);
     // Named for the version this build brings it up to.
-    assert_eq!(copy.file_name().unwrap(), "library.before-v31.db");
+    assert_eq!(copy.file_name().unwrap(), "library.before-v32.db");
     let old = rusqlite::Connection::open(&copy).unwrap();
     let (version, stale): (i64, i64) = old
         .query_row("SELECT (SELECT user_version FROM pragma_user_version), (SELECT COUNT(*) FROM tracks WHERE words_key = 'stale|key')", [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -189,7 +189,7 @@ fn likes_go_both_ways_one_per_song_and_an_unlike_clears_every_row_of_it() {
     let here = id_of(&library, "Here");
 
     // A like for a song the library has (by ISRC, other words) is that row; one it lacks becomes a described row.
-    let n = library.mirror_set_likes(&[wire("Here (Remastered)", "A", Some("USAAA0000002")), wire("Brand New", "B", None)], &[], NOW).unwrap();
+    let n = library.mirror_set_likes(&[(wire("Here (Remastered)", "A", Some("USAAA0000002")), None), (wire("Brand New", "B", None), None)], &[], NOW).unwrap();
     assert_eq!(n, 2);
     let liked = library.mirror_liked().unwrap();
     assert_eq!(liked.len(), 2);
@@ -197,7 +197,7 @@ fn likes_go_both_ways_one_per_song_and_an_unlike_clears_every_row_of_it() {
     let new = id_of(&library, "Brand New");
     assert_eq!(library.search("Brand New", 5).unwrap().len(), 1);
     // Liked again: nothing changes, and the first like's time stays.
-    assert_eq!(library.mirror_set_likes(&[wire("Brand New", "B", None)], &[], NOW + 5).unwrap(), 0);
+    assert_eq!(library.mirror_set_likes(&[(wire("Brand New", "B", None), None)], &[], NOW + 5).unwrap(), 0);
 
     // Two liked rows of one song (a file and a described copy, each liked here): read once, both cleared by one unlike.
     library
@@ -243,6 +243,77 @@ fn an_unlike_clears_the_song_it_is_read_as_never_another_recording_of_its_words(
     assert_eq!(library.mirror_set_likes(&[], &[wire("Hurt", "Johnny Cash", Some("USAAA0000010"))], NOW + 30).unwrap(), 1);
     let left = library.mirror_liked().unwrap();
     assert_eq!(left.iter().map(|(_, s)| s.isrc.as_deref()).collect::<Vec<_>>(), vec![Some("USAAA0000011")]);
+}
+
+#[test]
+fn where_a_like_was_made_is_kept_and_the_heart_is_the_stash_like_alone() {
+    let dir = scratch("origins");
+    let db = dir.join("library.db");
+    let mut library = Library::open(&db).unwrap();
+    library.add_tracks([file_track("Here", "A", "C:/m/here.flac", None)]).unwrap();
+    let here = id_of(&library, "Here");
+    let spotify = Some(Origins::SPOTIFY);
+    let origins = |library: &Library| -> Vec<(String, Option<Vec<&'static str>>)> {
+        library.mirror_liked_on().unwrap().into_iter().map(|(_, s, o)| (s.title, o.map(Origins::names))).collect()
+    };
+    let row = |library: &Library, id: i64| library.tracks_at(0, 100).unwrap().into_iter().find(|r| r.id == id).unwrap();
+    let heart = |library: &Library, id: i64| row(library, id).liked;
+
+    // Another device's Spotify like: liked here with its origins, and not hearted.
+    library.mirror_set_likes(&[(wire("Here", "A", None), spotify)], &[], NOW).unwrap();
+    assert_eq!(origins(&library), vec![("Here".to_string(), Some(vec!["spotify"]))]);
+    assert!(!heart(&library, here));
+    assert_eq!(library.liked_at(0, 10).unwrap()[0].liked_on, Some(vec!["spotify"]));
+    // The heart adds Stash; taking it away leaves the Spotify like.
+    library.set_liked(here, true, NOW + 1).unwrap();
+    assert_eq!(origins(&library), vec![("Here".to_string(), Some(vec!["stash", "spotify"]))]);
+    assert!(heart(&library, here));
+    library.set_liked(here, false, NOW + 2).unwrap();
+    assert_eq!(origins(&library), vec![("Here".to_string(), Some(vec!["spotify"]))]);
+    // Un-hearting a like that is not the heart's changes nothing.
+    library.set_liked(here, false, NOW + 3).unwrap();
+    assert_eq!(origins(&library).len(), 1);
+    // A newer record replaces the origins: unknown is unknown (and hearted), and un-hearting it takes the like away.
+    library.mirror_set_likes(&[(wire("Here", "A", None), None)], &[], NOW + 4).unwrap();
+    assert_eq!(origins(&library), vec![("Here".to_string(), None)]);
+    assert!(heart(&library, here));
+    // A fill gives unknown origins theirs, never changes known ones.
+    assert_eq!(library.mirror_fill_likes(&[(wire("Here", "A", None), Origins::YOUTUBE)]).unwrap(), 1);
+    assert_eq!(origins(&library), vec![("Here".to_string(), Some(vec!["youtube"]))]);
+    assert_eq!(library.mirror_fill_likes(&[(wire("Here", "A", None), Origins::STASH)]).unwrap(), 0);
+    library.mirror_set_likes(&[(wire("Here", "A", None), None)], &[], NOW + 5).unwrap();
+    library.set_liked(here, false, NOW + 6).unwrap();
+    assert!(origins(&library).is_empty());
+    // `[]`: liked in no place this computer knows. Liked, not hearted; the heart makes it a Stash like too.
+    library.mirror_set_likes(&[(wire("Here", "A", None), Some(Origins::NONE))], &[], NOW + 7).unwrap();
+    assert_eq!(origins(&library), vec![("Here".to_string(), Some(vec![]))]);
+    assert!(!heart(&library, here));
+    library.set_liked(here, true, NOW + 8).unwrap();
+    assert_eq!(origins(&library), vec![("Here".to_string(), Some(vec!["stash"]))]);
+    // An unlike takes the like away whatever its origins.
+    library.mirror_set_likes(&[], &[wire("Here", "A", None)], NOW + 9).unwrap();
+    assert!(origins(&library).is_empty());
+    assert_eq!(row(&library, here).liked_on, None);
+
+    // Two liked rows of one song: one hearted before origins were kept (unknown), one a Spotify like. The song is both;
+    // a record received gives every row of it its origins.
+    library
+        .adopt(&Song { title: "Here".into(), artist: "A".into(), refs: vec![("some.addon".into(), "x1".into())], ..Song::default() })
+        .unwrap();
+    let rows: Vec<i64> = library.search("Here", 5).unwrap().iter().map(|r| r.id).collect();
+    assert_eq!(rows.len(), 2);
+    for id in &rows {
+        library.set_liked(*id, true, NOW + 10).unwrap();
+    }
+    // As a build before origins left the first row (its like unknown), and the other a Spotify like.
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute("UPDATE tracks SET liked_on = NULL WHERE id = ?1", [rows[0]]).unwrap();
+    raw.execute("UPDATE tracks SET liked_on = 2 WHERE id = ?1", [rows[1]]).unwrap();
+    drop(raw);
+    assert_eq!(origins(&library), vec![("Here".to_string(), Some(vec!["stash", "spotify"]))]);
+    library.mirror_set_likes(&[(wire("Here", "A", None), Some(Origins::YOUTUBE))], &[], NOW + 12).unwrap();
+    assert_eq!(origins(&library), vec![("Here".to_string(), Some(vec!["youtube"]))]);
+    assert!(rows.iter().all(|id| row(&library, *id).liked_on == Some(vec!["youtube"])));
 }
 
 // ------------------------------------------------------------------------------------------------ plays
@@ -397,8 +468,10 @@ fn full_record(map: BTreeMap<String, i64>) -> Record {
     r.snap_upto = 4;
     r.log_bytes = 999;
     let ops = vec![
-        MirrorOp::Like { s: song("L1"), on: true, at: at(1) },
-        MirrorOp::Like { s: song("L2"), on: false, at: at(2) },
+        MirrorOp::Like { s: song("L1"), on: true, at: at(1), liked_on: Some(Origins::STASH.with(Origins::SPOTIFY)) },
+        MirrorOp::Like { s: song("L2"), on: false, at: at(2), liked_on: None },
+        MirrorOp::Like { s: song("L3"), on: true, at: at(2), liked_on: Some(Origins::NONE) },
+        MirrorOp::Like { s: song("L4"), on: true, at: at(2), liked_on: None },
         MirrorOp::Play { s: song("P1"), played_at: 50 },
         MirrorOp::Play { s: song("P2"), played_at: 60 },
         MirrorOp::Pl(PlOp { id: "m_AAAAAAAAAAAAAAAA".into(), at: at(3), parent: None, name: "Road".into(), items: Some(vec![song("P1")]), follow: None, ro: false }),
@@ -411,7 +484,12 @@ fn full_record(map: BTreeMap<String, i64>) -> Record {
     r.last = Some(at(10));
     r.joined.insert(Kind::Likes, 3);
     r.joined.insert(Kind::Plays, 0);
-    r.base_likes = vec![LikeRec { s: song("L1"), on: true, at: at(1) }];
+    r.base_likes = vec![
+        LikeRec::new(song("L1"), true, at(1), Some(Origins::STASH.with(Origins::SPOTIFY))),
+        LikeRec::new(song("L3"), true, at(2), Some(Origins::NONE)),
+        LikeRec::new(song("L4"), true, at(2), None),
+    ];
+    r.likes_upto = 9;
     r.base_plays.floor = 40;
     r.base_plays.ids.insert("p1|a|50".into());
     r.base_plays.cleared_before = 5;
@@ -457,7 +535,7 @@ fn the_record_is_kept_in_the_library_file_whole_and_only_what_changed_is_written
     // One more play in the view, a like flipped, the playlist's id on another playlist: written, and read back so.
     let mut next = back.clone();
     next.view = apply_batch(&next.view, PHONE, 13, &[MirrorOp::Play { s: song("P3"), played_at: 70 }], true);
-    next.base_likes[0].on = false;
+    next.base_likes[0] = LikeRec::new(next.base_likes[0].s.clone(), false, next.base_likes[0].at.clone(), None);
     next.map = BTreeMap::from([("m_AAAAAAAAAAAAAAAA".to_string(), other)]);
     library.mirror_save(&mut again, &next).unwrap();
     let back = library.mirror_load(&mut Saved::default()).unwrap().unwrap();
@@ -656,7 +734,7 @@ fn v30_drops_the_mirrored_plays_that_are_this_computer_s_own_once() {
         )
         .unwrap();
     }
-    conn.execute_batch("DROP TABLE playlist_covers;").unwrap();
+    conn.execute_batch("DROP TABLE playlist_covers; ALTER TABLE tracks DROP COLUMN liked_on;").unwrap();
     conn.pragma_update(None, "user_version", 29).unwrap();
     drop(conn);
 
@@ -681,7 +759,7 @@ fn a_library_one_version_behind_gets_a_safety_copy_with_its_data_and_only_two_ar
     }
     // A library at version 30: the covers table is not there yet.
     let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute_batch("DROP TABLE playlist_covers; PRAGMA user_version = 30;").unwrap();
+    conn.execute_batch("DROP TABLE playlist_covers; ALTER TABLE tracks DROP COLUMN liked_on; PRAGMA user_version = 30;").unwrap();
     drop(conn);
     // Older copies from earlier migrations.
     for v in [27, 28, 29] {
@@ -689,11 +767,74 @@ fn a_library_one_version_behind_gets_a_safety_copy_with_its_data_and_only_two_ar
     }
     Library::open(&db).unwrap();
     let copy = stash_core::db::safety_copy_of(&db, stash_core::db::SCHEMA_VERSION);
-    assert!(copy.ends_with("library.before-v31.db"));
+    assert!(copy.ends_with("library.before-v32.db"));
     let old = rusqlite::Connection::open(&copy).unwrap();
     let (version, tracks): (i64, i64) =
         old.query_row("SELECT (SELECT user_version FROM pragma_user_version), (SELECT COUNT(*) FROM tracks)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((version, tracks), (30, 1), "the library as it was, data intact");
-    let left: Vec<bool> = [27, 28, 29, 31].iter().map(|v| dir.join(format!("library.before-v{v}.db")).exists()).collect();
+    let left: Vec<bool> = [27, 28, 29, 32].iter().map(|v| dir.join(format!("library.before-v{v}.db")).exists()).collect();
     assert_eq!(left, vec![false, false, true, true], "the newest two are kept");
+}
+
+#[test]
+fn a_v31_library_keeps_every_like_with_its_origins_unknown() {
+    let dir = scratch("v31-likes");
+    let db = dir.join("library.db");
+    {
+        let mut library = Library::open(&db).unwrap();
+        library
+            .add_tracks([
+                file_track("Liked One", "A", "C:/m/l1.flac", None),
+                file_track("Liked Two", "A", "C:/m/l2.flac", None),
+                file_track("Not Liked", "A", "C:/m/n.flac", None),
+            ])
+            .unwrap();
+    }
+    // As a build before origins left it: version 31, no `liked_on`, two likes with their times.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE tracks DROP COLUMN liked_on;
+         UPDATE tracks SET liked_at_ms = 111 WHERE title = 'Liked One';
+         UPDATE tracks SET liked_at_ms = 222 WHERE title = 'Liked Two';
+         PRAGMA user_version = 31;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let library = Library::open(&db).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 32);
+    let rows: Vec<(String, Option<i64>, Option<i64>)> = conn
+        .prepare("SELECT title, liked_at_ms, liked_on FROM tracks ORDER BY title")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    // Every like kept, its time too; where it was made is unknown (NULL), as is a track's not liked.
+    assert_eq!(
+        rows,
+        vec![
+            ("Liked One".to_string(), Some(111), None),
+            ("Liked Two".to_string(), Some(222), None),
+            ("Not Liked".to_string(), None, None),
+        ]
+    );
+    // Unknown counts as made in Stash: both are hearted, and both are what the mirror sends, unknown.
+    let liked = library.liked_at(0, 10).unwrap();
+    assert_eq!(liked.len(), 2);
+    assert!(liked.iter().all(|r| r.liked && r.liked_on.is_none()));
+    // The safety copy is the library as it was: version 31, both likes.
+    let copy = stash_core::db::safety_copy_of(&db, stash_core::db::SCHEMA_VERSION);
+    assert!(copy.ends_with("library.before-v32.db"));
+    let old = rusqlite::Connection::open(&copy).unwrap();
+    let (version, likes): (i64, i64) = old
+        .query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version), (SELECT COUNT(*) FROM tracks WHERE liked_at_ms IS NOT NULL)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((version, likes), (31, 2));
 }

@@ -53,7 +53,7 @@ fn essence(file: &Incoming) -> (Timed, Listed, Timed) {
     (
         file.likes
             .iter()
-            .map(|(s, at)| (format!("{} / {}", s.title, s.artist), *at))
+            .map(|(s, at, _)| (format!("{} / {}", s.title, s.artist), *at))
             .collect(),
         file.playlists
             .iter()
@@ -349,6 +349,8 @@ fn what_was_done_here_goes_out_and_what_only_works_here_stays() {
         ),
         (Some("Tagged"), Some(5_000), Some("t9"))
     );
+    // A heart made here is a Stash like, and the file says so.
+    assert_eq!(out["likes"][0]["liked_on"], serde_json::json!(["stash"]));
     let playlist = &out["playlists"][0];
     assert_eq!(
         (
@@ -380,6 +382,82 @@ fn what_was_done_here_goes_out_and_what_only_works_here_stays() {
         ),
         (1, 1, 1, 1)
     );
+    let row = |library: &Library, title: &str| library.liked_at(0, 10).unwrap().into_iter().find(|r| r.title == title).unwrap();
+    assert_eq!(row(&other, "Tagged").liked_on, Some(vec!["stash"]));
+
+    // A file whose like was made on Spotify, of a song liked here with its origins unknown (from before they were kept):
+    // the like gains Spotify, and the heart stays (unknown counted as made in Stash). One the file does not say of keeps
+    // its own; a song new here comes in with the file's.
+    let mut third = Library::open_in_memory().unwrap();
+    third.add_tracks([file_track("Tagged", "Band", "C:/m/t.flac"), file_track("Plain", "Band", "C:/m/p.flac")]).unwrap();
+    let (t, plain) = (id_of(&third, "Tagged"), id_of(&third, "Plain"));
+    third.like_from(t, None, 1).unwrap();
+    third.set_liked(plain, true, 1).unwrap();
+    let file = serde_json::json!({ "kind": "stash-web-library", "v": 1, "likes": [
+        { "item": { "title": "Tagged", "artist": "Band" }, "likedAt": 2, "liked_on": ["spotify"] },
+        { "item": { "title": "Plain", "artist": "Band" }, "likedAt": 2 },
+        { "item": { "title": "New", "artist": "Band" }, "likedAt": 2, "liked_on": ["youtube"] },
+        { "item": { "title": "Nowhere", "artist": "Band" }, "likedAt": 2, "liked_on": ["tidal"] }
+    ] })
+    .to_string();
+    third.import(&read(file.as_bytes(), NOW_MS).unwrap()).unwrap();
+    assert_eq!(row(&third, "Tagged").liked_on, Some(vec!["stash", "spotify"]));
+    assert!(row(&third, "Tagged").liked);
+    assert_eq!(row(&third, "Plain").liked_on, Some(vec!["stash"]));
+    assert_eq!((row(&third, "New").liked_on, row(&third, "New").liked), (Some(vec!["youtube"]), false));
+    // `[]`: liked in no place this computer knows. Listed, not hearted.
+    assert_eq!((row(&third, "Nowhere").liked_on, row(&third, "Nowhere").liked), (Some(vec![]), false));
+}
+
+#[test]
+fn the_heart_is_the_stash_like_alone_and_a_like_from_elsewhere_keeps_where_it_was_made() {
+    use stash_core::liked_on::Origins;
+    let mut library = Library::open_in_memory().unwrap();
+    let titles = ["Here", "Spotify", "Unknown", "Nowhere", "Sent"];
+    library
+        .add_tracks(titles.iter().map(|t| file_track(t, "Band", &format!("C:/m/{t}.flac"))))
+        .unwrap();
+    let id = |library: &Library, t: &str| id_of(library, t);
+    let like = |library: &Library, t: &str| library.like_of(id(library, t)).unwrap().map(|o| o.map(Origins::names));
+    let (here, spotify, unknown, nowhere, sent) =
+        (id(&library, "Here"), id(&library, "Spotify"), id(&library, "Unknown"), id(&library, "Nowhere"), id(&library, "Sent"));
+
+    // A heart on a song not liked: made in Stash.
+    assert!(library.set_liked(here, true, 1).unwrap());
+    assert_eq!(like(&library, "Here"), Some(Some(vec!["stash"])));
+    // A like made on Spotify: the heart adds Stash and keeps the first time; taking it back leaves the Spotify like.
+    library.like_from(spotify, Some(Origins::SPOTIFY), 2).unwrap();
+    library.set_liked(spotify, true, 3).unwrap();
+    assert_eq!(like(&library, "Spotify"), Some(Some(vec!["stash", "spotify"])));
+    library.set_liked(spotify, false, 4).unwrap();
+    assert_eq!(like(&library, "Spotify"), Some(Some(vec!["spotify"])));
+    library.set_liked(spotify, false, 5).unwrap();
+    assert_eq!(like(&library, "Spotify"), Some(Some(vec!["spotify"])), "not the heart's to take");
+    let first = library.liked_at(0, 10).unwrap().into_iter().find(|r| r.title == "Spotify").unwrap();
+    assert_eq!((first.liked_at_ms, first.liked), (Some(2), false));
+    // Unknown (a like from before origins were kept) counts as made in Stash: a heart leaves it unknown, taking it back
+    // takes the like away.
+    library.like_from(unknown, None, 6).unwrap();
+    library.set_liked(unknown, true, 7).unwrap();
+    assert_eq!(like(&library, "Unknown"), Some(None));
+    library.set_liked(unknown, false, 8).unwrap();
+    assert_eq!(like(&library, "Unknown"), None);
+    // Made in no place this computer knows: listed, not hearted; taking the heart back leaves nothing, so the like goes.
+    library.like_from(nowhere, Some(Origins::NONE), 9).unwrap();
+    assert_eq!(like(&library, "Nowhere"), Some(Some(vec![])));
+    library.set_liked(nowhere, false, 10).unwrap();
+    assert_eq!(like(&library, "Nowhere"), None);
+    // A song a phone sends liked: a like held here gains the origins it names, its unknown ones counting as Stash; one
+    // naming nothing leaves it as it is.
+    library.like_from(sent, None, 11).unwrap();
+    library.like_from(sent, None, 12).unwrap();
+    assert_eq!(like(&library, "Sent"), Some(None));
+    library.like_from(sent, Some(Origins::YOUTUBE), 13).unwrap();
+    assert_eq!(like(&library, "Sent"), Some(Some(vec!["stash", "youtube"])));
+    library.like_from(spotify, None, 14).unwrap();
+    assert_eq!(like(&library, "Spotify"), Some(Some(vec!["spotify"])), "no heart added by a send that says nowhere");
+    // The likes list them all; the counts too.
+    assert_eq!(library.counts().unwrap().liked, 3);
 }
 
 #[test]

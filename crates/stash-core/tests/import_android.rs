@@ -78,9 +78,14 @@ fn check(file: &Incoming) {
     assert_eq!(
         file.likes
             .iter()
-            .map(|(s, at)| (s.title.as_str(), *at))
+            .map(|(s, at, _)| (s.title.as_str(), *at))
             .collect::<Vec<_>>(),
         [("Pink + White", 5000), ("Nights", 4000)]
+    );
+    // Where each was made, as the app's own Send to computer file says it: a Stash like, and a Spotify Liked Songs one.
+    assert_eq!(
+        file.likes.iter().map(|(_, _, o)| o.map(stash_core::liked_on::Origins::names)).collect::<Vec<_>>(),
+        [Some(vec!["stash"]), Some(vec!["spotify"])]
     );
     let pink = &file.likes[0].0;
     assert_eq!(

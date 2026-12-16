@@ -61,7 +61,7 @@ fn the_golden_file_reads_as_the_other_stashes_read_it() {
         (3, 2, 3)
     );
 
-    let (pink, liked_at) = &file.likes[1];
+    let (pink, liked_at, _) = &file.likes[1];
     assert_eq!(
         (
             pink.title.as_str(),
@@ -382,7 +382,7 @@ fn what_is_not_a_stash_library_file_is_refused_and_what_does_not_fit_is_left_out
     .to_string();
     let file = read(odd.as_bytes(), NOW_MS).unwrap();
     assert_eq!(file.likes.len(), 1);
-    let (kept, liked_at) = &file.likes[0];
+    let (kept, liked_at, _) = &file.likes[0];
     assert_eq!(
         (kept.title.as_str(), kept.isrc.as_deref(), kept.duration_ms),
         ("Kept song", None, None)

@@ -764,9 +764,18 @@ fn what_is_done_here_goes_out_as_a_library_file() {
         (liked["liked"].as_bool(), liked["counts"]["liked"].as_u64()),
         (Some(true), Some(1))
     );
+    // The heart is the Stash like (sync-v1 §7.1): the answer says where the song is liked now.
+    assert_eq!((liked["liked_any"].as_bool(), &liked["liked_on"]), (Some(true), &json!(["stash"])));
     client.post("/api/tracks/like", json!({ "id": bravo, "liked": true }));
     let unliked = client.post("/api/tracks/like", json!({ "id": bravo, "liked": false }));
     assert_eq!(unliked["counts"]["liked"].as_u64(), Some(1));
+    assert_eq!(
+        (unliked["liked"].as_bool(), unliked["liked_any"].as_bool(), &unliked["liked_on"]),
+        (Some(false), Some(false), &Value::Null)
+    );
+    // The liked list says where each like was made.
+    let rows = client.get("/api/liked").1;
+    assert_eq!((rows["rows"][0]["id"].as_i64(), &rows["rows"][0]["liked_on"]), (Some(alpha), &json!(["stash"])));
     assert_eq!(
         client
             .send("/api/tracks/like", json!({ "id": 999, "liked": true }))
