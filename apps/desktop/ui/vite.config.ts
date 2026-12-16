@@ -56,6 +56,8 @@ export default defineConfig({
 	server: { host: '127.0.0.1', port: 5199, strictPort: true },
 	test: {
 		include: ['src/**/*.test.ts'],
-		environment: 'node'
+		environment: 'node',
+		// Stylesheets are empty in tests, except one imported `?raw`, which is its text (lib/sessions/styles.test.ts reads sessions.css).
+		css: { include: [/[?&]raw(?:&|$)/] }
 	}
 });

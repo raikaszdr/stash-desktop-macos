@@ -9,6 +9,7 @@
 	import { agoText, recent, verbOf } from './activity';
 	import { session } from './session.svelte';
 	import { initialOf, personColor } from './words';
+	import './sessions.css';
 
 	let now = $state(Date.now());
 	const tick = setInterval(() => (now = Date.now()), 15_000);

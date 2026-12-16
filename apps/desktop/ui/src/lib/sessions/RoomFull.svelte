@@ -207,7 +207,8 @@
 {/if}
 
 <style>
-	.ssf { position: fixed; inset: 0; z-index: 40; display: grid; grid-template-rows: auto 1fr auto; gap: 16px; padding: max(16px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); background: var(--wp-main); color: var(--wp-text); overflow: hidden; }
+	/* Below the window's own top bar (TitleBar.svelte), where Now playing is: --tb-h is its height, 0 when the window has the system's frame. */
+	.ssf { position: fixed; inset: var(--tb-h, 0px) 0 0; z-index: 40; display: grid; grid-template-rows: auto 1fr auto; gap: 16px; padding: max(16px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); background: var(--wp-main); color: var(--wp-text); overflow: hidden; }
 	.ssf-bg { position: absolute; inset: -10%; background: var(--art) center / cover, linear-gradient(165deg, var(--c1), #0b0b12); filter: blur(70px) saturate(1.5); opacity: .85; }
 	.ssf-bg::after { content: ''; position: absolute; inset: 0; background: linear-gradient(180deg, rgb(0 0 0 / .15), rgb(0 0 0 / .55)); }
 	.ssf > :not(.ssf-bg) { position: relative; }

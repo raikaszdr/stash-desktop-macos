@@ -21,6 +21,7 @@ import { arrivals, noted, type Activity, type ActivityKind } from './activity';
 import { faceText, isFace } from './faces';
 import { Follower, songKey } from './follow';
 import { HostBridge } from './host';
+import { BoothRequests, refusedText, type Request } from './requests';
 import { RoomSocket, type Frame, type RoomStatus, type SocketLike } from './room';
 import type { FollowedStation, LiveSession, StationSummary, UpcomingStation, Vote } from './rules';
 import { endedText, isPhrase, personColor, phraseText, type PhraseId } from './words';
@@ -45,8 +46,7 @@ export type FeedLine = { key: string; text: string; who: string; color: string; 
 export type Float = { id: number; face: string; color: string; x: number; big: boolean };
 /** This listener's own requests: waiting for the DJ, or in the queue ("Up next"). */
 export type MyRequest = { id: string | null; track: WireTrack; state: 'waiting' | 'queued' };
-/** A request waiting for the DJ (the host sees everyone's). */
-export type Request = { id: string; from: string; track: WireTrack };
+export type { Request };
 
 const HEARD_MS = 120_000;
 const NAME_KEY = 'stash.sessions.name';
@@ -92,6 +92,8 @@ class SessionState {
 
 	private room: RoomSocket | null = null;
 	private bridge: HostBridge | null = null;
+	/** The host's requests and the answers on their way (requests.ts): [requests] is what it shows. */
+	private desk: BoothRequests | null = null;
 	/** A tune-in or Go live on its way. */
 	private busy = false;
 	private follower: Follower | null = null;
@@ -261,6 +263,7 @@ class SessionState {
 			open: (url) => new WebSocket(url) as unknown as SocketLike
 		});
 		this.room = room;
+		this.desk = new BoothRequests((m) => room.send(m));
 		const bridge = new HostBridge(p, (m) => room.send(m), Date.now, () => (room.synced ? room.roomNow() : null));
 		this.bridge = bridge;
 		this.unsubscribe = p.state.subscribe((st: PlayerState) =>
@@ -278,10 +281,10 @@ class SessionState {
 		return true;
 	}
 
-	/** The host's answer to a request: Play next, Add to queue, or pass. */
+	/** The host's answer to a request: Play next, Add to queue, or pass. It leaves the booth; a refusal brings it back (`refused`). */
 	answer(id: string, action: 'next' | 'queue' | 'pass'): void {
-		if (this.role !== 'host' || !this.room?.send({ t: 'requestAction', id, action })) return;
-		this.requests = this.requests.filter((r) => r.id !== id);
+		if (this.role !== 'host' || !this.desk?.answer(id, action)) return;
+		this.requests = this.desk.list;
 	}
 
 	/** Auto-accept: requests go straight into the queue (as Add to queue). */
@@ -408,6 +411,11 @@ class SessionState {
 			case 'welcome': {
 				const st = (f.state ?? {}) as Record<string, unknown>;
 				if (this.bridge && typeof f.memberId === 'string') this.bridge.welcome(f.memberId, st);
+				// A new socket: answers sent on the old one are forgotten (the room's list comes next).
+				if (this.desk) {
+					this.desk.reset();
+					this.requests = this.desk.list;
+				}
 				this.hostId = str(st.host, 16);
 				this.members = this.cleanMembers(st.members);
 				this.info = this.cleanInfo(st.session) ?? this.info;
@@ -464,8 +472,10 @@ class SessionState {
 			case 'requests': {
 				const list = Array.isArray(f.requests) ? f.requests : [];
 				if (this.role === 'host') {
-					this.requests = list.filter((r): r is Request => !!r && typeof r.id === 'string' && typeof r.from === 'string' && !!r.track && typeof r.track.t === 'string').slice(0, 30);
-					for (const r of this.requests) {
+					if (!this.desk) return;
+					const all = this.desk.take(list);
+					this.requests = this.desk.list;
+					for (const r of all) {
 						if (this.requestsSeen.has(r.id)) continue;
 						this.requestsSeen.add(r.id);
 						this.note('request', r.from, `${r.track.t} · ${r.track.a}`);
@@ -485,6 +495,15 @@ class SessionState {
 			case 'requestPassed': {
 				const t = f.track as WireTrack | undefined;
 				if (t?.t) ui.toast(`${this.hostName} passed on ${t.t}.`);
+				return;
+			}
+			case 'refused': {
+				// The host's Next or Queue, turned down: the request is still waiting, so it is back in the booth.
+				const r = this.desk?.refused(f);
+				if (!r || !this.desk) return;
+				this.requests = this.desk.list;
+				const said = refusedText(f, r);
+				if (said) ui.toast(said);
 				return;
 			}
 			case 'ended':
@@ -587,6 +606,7 @@ class SessionState {
 		this.follower?.dispose();
 		this.follower = null;
 		this.bridge = null;
+		this.desk = null;
 		ui.hosting = null;
 		sessionActive.hosting = false;
 		this.unsubscribe?.();
