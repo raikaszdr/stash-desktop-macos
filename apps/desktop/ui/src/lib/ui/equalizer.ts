@@ -5,8 +5,8 @@ import type { CoreEq, Device } from '../core';
 /** An output's name for the listener: "The system’s choice", or the system's own name for it. */
 export const outName = (d: Device) => (d.name === 'auto' ? 'The system’s choice' : d.description || d.name);
 
-/** The output in use has something set: a correction, or a tone other than As is. */
-const isSet = (eq: CoreEq) => eq.correction !== null || eq.bass !== 'as-is' || eq.treble !== 'as-is';
+/** The output in use has something set: a correction, a band, Bass or Treble away from 0. */
+const isSet = (eq: CoreEq) => eq.correction !== null || eq.bass !== 0 || eq.treble !== 0 || eq.bands.some((b) => b !== 0);
 
 const count = (n: number, one: string, more: string) => `${n} ${n === 1 ? one : more}`;
 
