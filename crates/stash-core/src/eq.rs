@@ -1323,6 +1323,10 @@ fn refused<T>(words: impl Into<String>) -> Result<T> {
     Err(Error::Refused(words.into()))
 }
 
+/// The shared test vectors the Android and web ports pass (`tests/fixtures/eq-vectors.json`).
+#[cfg(test)]
+mod vectors;
+
 #[cfg(test)]
 mod tests {
     use super::*;
