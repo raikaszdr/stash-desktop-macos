@@ -1078,6 +1078,103 @@ fn the_queue_is_edited_while_it_plays() {
 }
 
 #[test]
+fn a_move_made_while_shuffled_stays_when_shuffle_goes_off() {
+    let Some(library) = library() else { return };
+    let dir = scratch("player-shuffle-move");
+    let paths: Vec<_> = (0..8).map(|n| dir.join(format!("{n}.wav"))).collect();
+    for path in &paths {
+        write_wav(path, RATE, &signal(RATE as usize * 3));
+    }
+    let track = |n: usize| item(n as i64, &format!("T{n}"), &paths[n]);
+    let player = Player::start(&library, &Output::Silent).unwrap();
+    let titles = || {
+        player
+            .queue_at(0, 50)
+            .iter()
+            .map(|t| t.title.clone())
+            .collect::<Vec<_>>()
+    };
+    let now = |s: &PlayerState| s.track.as_ref().map(|t| t.title.clone());
+    // A shuffled queue whose order is known (a random one could put a song where a move takes it): T0 playing, held
+    // paused so nothing moves on, then T5 T2 T7 T1 T6 T3 T4; shuffle off would give T0 to T7.
+    let shuffled = || {
+        player.stop().unwrap();
+        let order = [0, 5, 2, 7, 1, 6, 3, 4];
+        player.restore(Kept {
+            items: order.iter().map(|&n| track(n)).collect(),
+            place: 0,
+            seconds: 0.0,
+            from: None,
+            shuffle: true,
+            // The places of T0, T1, … among the items: the order they had before the shuffle.
+            original: Some(
+                (0..8)
+                    .map(|n| order.iter().position(|&m| m == n).unwrap())
+                    .collect(),
+            ),
+            repeat: Repeat::Off,
+        });
+        assert!(player.jump(0));
+        until(&player, "T0 playing", |s| {
+            s.status == "playing" && s.index == Some(0)
+        });
+        player.set_paused(true).unwrap();
+        until(&player, "T0 paused", |s| {
+            s.status == "paused" && !s.resting && s.index == Some(0)
+        });
+        assert_eq!(titles(), ["T0", "T5", "T2", "T7", "T1", "T6", "T3", "T4"]);
+        assert!(player.state().shuffle);
+    };
+    // Shuffle off: the order it had, but the moved song stays after the song it was put after; T0 plays on.
+    let off = |want: [&str; 8]| {
+        player.set_shuffle(false);
+        assert_eq!(titles(), want);
+        let state = player.state();
+        assert_eq!(
+            (state.shuffle, state.index, now(&state), state.status),
+            (false, Some(0), Some("T0".into()), "paused")
+        );
+    };
+
+    // Up: T3, dragged from seventh place to third, after T5.
+    shuffled();
+    assert!(player.move_item(6, 2));
+    assert_eq!(titles(), ["T0", "T5", "T3", "T2", "T7", "T1", "T6", "T4"]);
+    off(["T0", "T1", "T2", "T4", "T5", "T3", "T6", "T7"]);
+
+    // Down: T2, dragged from third place to sixth, after T6.
+    shuffled();
+    assert!(player.move_item(2, 5));
+    assert_eq!(titles(), ["T0", "T5", "T7", "T1", "T6", "T2", "T3", "T4"]);
+    off(["T0", "T1", "T3", "T4", "T5", "T6", "T2", "T7"]);
+
+    // The song right after the playing one: T5, dragged down to fifth place, after T1.
+    shuffled();
+    assert!(player.move_item(1, 4));
+    assert_eq!(titles(), ["T0", "T2", "T7", "T1", "T5", "T6", "T3", "T4"]);
+    off(["T0", "T1", "T5", "T2", "T3", "T4", "T6", "T7"]);
+
+    // Up to right after the playing one: T4, dragged from last place to second, plays next with shuffle off too.
+    shuffled();
+    assert!(player.move_item(7, 1));
+    assert_eq!(titles(), ["T0", "T4", "T5", "T2", "T7", "T1", "T6", "T3"]);
+    off(["T0", "T4", "T1", "T2", "T3", "T5", "T6", "T7"]);
+
+    // Kept for next time while shuffled, the move is in the order shuffle off goes back to.
+    shuffled();
+    assert!(player.move_item(6, 2));
+    let (_, items, original) = player.keep();
+    let before: Vec<&str> = original
+        .unwrap()
+        .iter()
+        .map(|&p| items[p].title.as_str())
+        .collect();
+    assert_eq!(before, ["T0", "T1", "T2", "T4", "T5", "T3", "T6", "T7"]);
+    drop(player);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn tracks_are_taken_out_wherever_they_are_in_one_go() {
     let Some(library) = library() else { return };
     let dir = scratch("player-retain");
