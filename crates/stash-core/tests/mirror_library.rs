@@ -296,10 +296,8 @@ fn where_a_like_was_made_is_kept_and_the_heart_is_the_stash_like_alone() {
     assert_eq!(row(&library, here).liked_on, None);
 
     // Two liked rows of one song: one hearted before origins were kept (unknown), one a Spotify like. The song is both;
-    // a record received gives every row of it its origins.
-    library
-        .adopt(&Song { title: "Here".into(), artist: "A".into(), refs: vec![("some.addon".into(), "x1".into())], ..Song::default() })
-        .unwrap();
+    // a record received gives every row of it its origins. (Two files of one song are two rows.)
+    library.add_tracks([file_track("Here", "A", "D:/copy/here.flac", None)]).unwrap();
     let rows: Vec<i64> = library.search("Here", 5).unwrap().iter().map(|r| r.id).collect();
     assert_eq!(rows.len(), 2);
     for id in &rows {

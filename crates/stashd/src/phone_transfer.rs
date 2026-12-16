@@ -5166,7 +5166,8 @@ mod tests {
         phone.sends_library(library.to_string().into_bytes());
         let mut tries = Tries::default();
         here.take(&phone, &mut tries);
-        assert_eq!(here.choose(10, &["5.wav", "6.wav"]), Ok(2));
+        // Its likes chosen to come in: so the send's library is read for this take, and says where its likes were made.
+        assert_eq!(choose_with(&here, 10, Choice::All, parts(true, false, &[], false)), Ok(2));
         assert_eq!(here.take(&phone, &mut tries).unwrap().taken, 2);
         // Neither is a Stash like (no heart): Song 5 is liked where the send's library says, Song 6 as it was here.
         let rows = here.library.lock().unwrap().liked_at(0, 100).unwrap();
