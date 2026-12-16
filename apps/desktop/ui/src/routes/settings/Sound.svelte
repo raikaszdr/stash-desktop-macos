@@ -156,7 +156,7 @@
 		</div>
 		<div class="eq-two">
 			<EqTones {live} id="eq-tone" size="large" />
-			<div id="corr-l"><EqCorrection {live} size="large" removable /></div>
+			<div id="corr-l"><EqCorrection {live} removable /></div>
 		</div>
 		{#if eqAlert || eq.reopen_at_pause}
 			<div class="set-row set-note">
@@ -241,8 +241,7 @@
 	.eq-tx p { margin: 0; font: 400 13px/18px var(--font-body); color: var(--wp-text); }
 	.eq-tx .eq-note { margin-top: 2px; display: flex; align-items: center; gap: 5px; font-size: 12px; line-height: 16px; color: var(--wp-text-2); }
 	.eq-note :global(.ic) { width: 14px; height: 14px; flex: none; fill: currentColor; }
-	.eq-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; align-items: center; min-height: 104px; box-sizing: border-box; padding: 12px 16px 12px 20px; }
-	@media (max-width: 760px) { .eq-two { grid-template-columns: minmax(0, 1fr); } }
+	.eq-two { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; box-sizing: border-box; padding: 12px 16px 14px 20px; }
 
 	.eq-outs-h { display: grid; gap: 2px; padding: 12px 16px 12px 20px; }
 	.eq-out { display: flex; align-items: center; gap: 14px; min-height: 56px; box-sizing: border-box; padding: 8px 16px 8px 20px; }

@@ -115,10 +115,8 @@
 			</div>
 			<CompareButton {live} />
 		</div>
-		<div class="eqp-two">
-			<EqTones {live} id="eqp-tone" />
-			<EqCorrection {live} />
-		</div>
+		<EqTones {live} id="eqp-tone" />
+		<EqCorrection {live} />
 		<div class="eqp-foot">
 			<a href="/settings?c=sound" onclick={settings}>More in Settings › Sound</a>
 			{#if !naming}<button type="button" class="btn ghost" onclick={() => live.reset()}>Reset</button>{/if}
@@ -145,7 +143,6 @@
 	.eqp-tx p { margin: 0; font: 400 13px/18px var(--font-body); color: var(--wp-text); }
 	.eqp-tx .eqp-note { margin-top: 2px; display: flex; align-items: center; gap: 5px; font-size: 12px; line-height: 16px; color: var(--wp-text-2); }
 	.eqp-tx .eqp-no { margin-top: 2px; font-size: 12px; line-height: 16px; color: var(--red); }
-	.eqp-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: center; }
 	.eqp-foot { display: flex; align-items: center; gap: 8px; padding-top: 14px; border-top: 1px solid var(--wp-line-2); }
 	.eqp-foot a { margin-right: auto; display: inline-flex; align-items: center; min-height: 36px; font: 600 13px/1 var(--font-body); color: var(--acc-text); text-decoration: none; }
 	@media (hover: hover) and (pointer: fine) { .eqp-foot a:hover { text-decoration: underline; } }
