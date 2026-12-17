@@ -141,7 +141,8 @@ fn peak(x: &[f32]) -> f32 {
     x.iter().fold(0f32, |m, s| m.max(s.abs()))
 }
 
-/// What the equalizer does to a tone of `hz` in a song at `rate`: its filters for that rate, less the room it leaves.
+/// What the equalizer does to a tone of `hz` in a song at `rate`: its filters for that rate and its preamp (a set's
+/// own, when below 0). Below the limiter's ceiling, that is what is heard.
 fn expected_db(eq: &Eq, hz: f64, rate: u32) -> f64 {
     match Chain::plan(eq, Some(rate)) {
         None => 0.0,
@@ -399,11 +400,7 @@ fn a_cut_does_what_the_math_says() {
     let left = level_db(&played.out, &base, 2, 0, from, to);
     let right = level_db(&played.out, &base, 2, 1, from, to);
     let band = correction(CUT).bands[0];
-    assert!(
-        eq.room_db().abs() < 1e-9,
-        "a cut leaves no room: {}",
-        eq.room_db()
-    );
+    assert_eq!(eq.preamp_db(), 0.0, "a cut plays at a preamp of 1");
     assert!(
         (left + 6.0).abs() < 0.02,
         "441 Hz is cut by 6 dB: {left:.3}"
@@ -464,10 +461,45 @@ fn a_file_plays_as_equalizer_apo_reads_it() {
     }
 }
 
+/// The limiter's ceiling as a sample value, and a hair above it for the float the engine hands out.
+fn ceiling() -> f64 {
+    eq::CEILING.parse::<f64>().unwrap() + 1e-7
+}
+
 #[test]
-fn boosts_leave_room_and_nothing_clips() {
+fn boosts_are_louder_and_the_limiter_holds_the_peaks_under_full_scale() {
     let Some(library) = library() else { return };
-    let dir = scratch("eq-room");
+    let dir = scratch("eq-boost");
+    // A quiet song (441 Hz on the left, 663 Hz on the right, both at 0.25): +6 dB at 441 Hz is heard as +6, nothing
+    // made quieter, and it stays under the ceiling, so the limiter does nothing.
+    let quiet = tone(3.0, RATE, &[441.0, 663.0], 0.25);
+    let quiet_song = dir.join("quiet.wav");
+    write_wav_channels(&quiet_song, RATE, 2, &quiet);
+    let six = with(Some(correction(BOOST6)), 0.0, 0.0);
+    assert_eq!(six.preamp_db(), 0.0, "nothing is made quieter");
+    let played = play(
+        &library,
+        &dir.join("quiet-out.wav"),
+        &[here(&quiet_song)],
+        &|player: &Player| player.set_eq(six.clone()).unwrap(),
+        &[],
+    );
+    let base = to_floats(&quiet);
+    let end = frames(&played);
+    let left = level_db(&played.out, &base, 2, 0, RATE as usize / 2, end);
+    assert!(
+        (left - 6.0).abs() < 0.02,
+        "441 Hz is 6 dB louder: {left:.3}"
+    );
+    let right = level_db(&played.out, &base, 2, 1, RATE as usize / 2, end);
+    let want = expected_db(&six, 663.0, RATE);
+    assert!(
+        (right - want).abs() < 0.02,
+        "663 Hz: {right:.3}, want {want:.3}"
+    );
+
+    // The usual song (441 Hz at 0.6) with +12 dB there goes to 2.4 (+7.6 dBFS) on paper: the limiter holds every
+    // sample at or under −0.3 dBFS, and the samples are all numbers.
     let input = signal(RATE as usize * 3);
     let song = dir.join("song.wav");
     write_wav(&song, RATE, &input);
@@ -478,7 +510,6 @@ fn boosts_leave_room_and_nothing_clips() {
         0.0,
         0.0,
     );
-    assert!((eq.room_db() - 13.0).abs() < 0.02, "room {}", eq.room_db());
     let played = play(
         &library,
         &dir.join("out.wav"),
@@ -486,21 +517,17 @@ fn boosts_leave_room_and_nothing_clips() {
         &|player: &Player| player.set_eq(eq.clone()).unwrap(),
         &[],
     );
-    let left: Vec<f32> = played
-        .out
-        .iter()
-        .step_by(2)
-        .skip(RATE as usize / 2)
-        .copied()
-        .collect();
-    let want = 0.6 * 10f64.powf(-1.0 / 20.0);
-    assert!(
-        (peak(&left) as f64 - want).abs() < 0.001,
-        "the 441 Hz peak is {} (+12 dB less 13 dB of room: {want:.4})",
-        peak(&left)
+    assert_eq!(
+        frames(&played),
+        input.len() / 2,
+        "no sample added or dropped"
     );
-    assert!(peak(&played.out) < 0.9999, "no sample at full scale");
-    assert_eq!(played.last.eq.softer_db, 13.0);
+    assert!(played.out.iter().all(|s| s.is_finite()), "no NaN");
+    let top = peak(&played.out) as f64;
+    assert!(
+        top <= ceiling() && top > 0.95,
+        "the peaks are held at the ceiling, never over: {top}"
+    );
 
     // ReplayGain comes after the equalizer: the same, softer.
     let tagged = dir.join("tagged.wav");
@@ -533,8 +560,8 @@ fn boosts_leave_room_and_nothing_clips() {
         .copied()
         .collect();
     assert!(
-        (peak(&left) as f64 - want / 2.0).abs() < 0.002,
-        "evened out: {}",
+        (peak(&left) as f64 - top / 2.0).abs() < 0.002,
+        "evened out: {} against {top} before",
         peak(&left)
     );
 }
@@ -637,8 +664,8 @@ fn turned_off_mid_song_it_glides_out_and_the_samples_come_back_exact() {
     drop(player);
     let after = after.into_inner().unwrap();
     assert!(
-        after.contains("@frames") && !after.contains("@eq:"),
-        "after the glide out: {after}"
+        after.contains("@frames") && after.contains("@limit") && !after.contains("@eq:"),
+        "after the glide out, the frames and the limiter (at full scale) wait for the next seam: {after}"
     );
     assert_eq!(cleared, "", "the next song plays with no filter at all");
 
@@ -659,6 +686,163 @@ fn turned_off_mid_song_it_glides_out_and_the_samples_come_back_exact() {
     let (step, at) = max_step(first, 2, 1, input.len() / 2);
     assert!(
         step <= 1.2 * own_step(&input),
+        "the largest step is {step} at frame {at}"
+    );
+}
+
+/// The largest second difference (|x[n] − 2x[n−1] + x[n−2]|) on any channel between frames `a` and `b`, and where it
+/// is: a jump in the samples shows here at its full size, against a tone's own of only amplitude·(2πf/rate)².
+fn max_bend(x: &[f32], channels: usize, a: usize, b: usize) -> (f32, usize) {
+    let mut best = (0f32, 0usize);
+    for f in a.max(2)..b.min(x.len() / channels) {
+        for c in 0..channels {
+            let d = (x[f * channels + c] - 2.0 * x[(f - 1) * channels + c]
+                + x[(f - 2) * channels + c])
+                .abs();
+            if d > best.0 {
+                best = (d, f);
+            }
+        }
+    }
+    best
+}
+
+/// How smooth a change mid-song was: the largest step and bend over the whole song (and the frame of that bend),
+/// against the larger of the steady song's before the change (0.2 to 0.9 s) and after it (the last 2 s). 1 is as
+/// smooth as the song itself.
+fn smoothness(p: &Played) -> (f32, f32, usize) {
+    let end = frames(p);
+    let second = RATE as usize;
+    let before = (second / 5, second * 9 / 10);
+    let after = (end - 2 * second, end);
+    let step = max_step(&p.out, 2, 1, end).0
+        / max_step(&p.out, 2, before.0, before.1)
+            .0
+            .max(max_step(&p.out, 2, after.0, after.1).0);
+    let (most, at) = max_bend(&p.out, 2, 2, end);
+    let bend = most
+        / max_bend(&p.out, 2, before.0, before.1)
+            .0
+            .max(max_bend(&p.out, 2, after.0, after.1).0);
+    (step, bend, at)
+}
+
+#[test]
+fn turning_it_on_or_off_and_its_first_band_mid_song_are_as_smooth_as_the_song() {
+    let Some(library) = library() else { return };
+    let dir = scratch("eq-smooth");
+    let (song, input) = long_song(&dir, 24);
+    let looks = eq::built_in();
+    let bass = Eq {
+        on: true,
+        bands: looks[1].bands,
+        look: Some("bass".into()),
+        ..Eq::default()
+    };
+    let off = Eq {
+        on: false,
+        ..bass.clone()
+    };
+    let flat = Eq {
+        on: true,
+        ..Eq::default()
+    };
+    let mut first_band = flat.clone();
+    first_band.bands[5] = 6.0;
+    let cases: [(&str, &Eq, &Eq); 3] = [
+        ("on", &off, &bass),
+        ("off", &bass, &off),
+        ("the first band", &flat, &first_band),
+    ];
+    let mut measured = Vec::new();
+    for (name, from, to) in cases {
+        let played = play(
+            &library,
+            &dir.join(format!("{}.wav", name.replace(' ', "-"))),
+            &[&song],
+            &|p: &Player| p.set_eq(from.clone()).unwrap(),
+            &[(1.0, &|p: &Player| p.set_eq(to.clone()).unwrap())],
+        );
+        let (step, bend, at) = smoothness(&played);
+        println!(
+            "EQ SMOOTH {name}: step {step:.4}, bend {bend:.4} at {:.4} s (1 is the song's own), {} frames of {}",
+            at as f64 / RATE as f64,
+            frames(&played),
+            input.len() / 2
+        );
+        measured.push((name, frames(&played), step, bend));
+    }
+    // Before (12-16: the room cut, glided in and out by the preamp), the same three measured steps 1.0000, 1.0177 and
+    // 1.0000 and bends 4.4576, 4.3955 and 4.4576: the bends were the preamp's glide, a gain stair every 256 frames,
+    // and the room left the song after the change quieter than before it, so the whole song's largest step was the
+    // song's own before the change. Now no preamp moves (bends about 1), and the song after is as loud as the
+    // equalizer makes it, so a band's switch (the same sends as before, the chain as linear, so the same size against
+    // the music) shows in the steps, a little over the song's own.
+    for (name, frames, step, bend) in measured {
+        assert_eq!(
+            frames,
+            input.len() / 2,
+            "{name}: no sample added or dropped"
+        );
+        assert!(
+            step <= 1.2,
+            "{name}: the largest step is {step} of the song's own"
+        );
+        assert!(
+            bend <= 1.5,
+            "{name}: the largest bend is {bend} of the song's own"
+        );
+    }
+}
+
+#[test]
+fn off_and_on_again_mid_song_a_loud_song_is_exact_while_off_and_held_under_the_ceiling_while_on() {
+    let Some(library) = library() else { return };
+    let dir = scratch("eq-off-on");
+    // A loud master: both tones at 0.99 (−0.09 dBFS), over the ceiling. With Bass +4 the limiter holds it.
+    let input = tone(24.0, RATE, &[441.0, 663.0], 0.99);
+    let path = dir.join("loud.wav");
+    write_wav_channels(&path, RATE, 2, &input);
+    let song = served(&[&path]).remove(0);
+    let on = with(None, 4.0, 0.0);
+    let off = Eq {
+        on: false,
+        ..on.clone()
+    };
+    let played = play(
+        &library,
+        &dir.join("out.wav"),
+        &[&song],
+        &|p: &Player| p.set_eq(on.clone()).unwrap(),
+        &[
+            (2.0, &|p: &Player| p.set_eq(off.clone()).unwrap()),
+            (12.0, &|p: &Player| p.set_eq(on.clone()).unwrap()),
+        ],
+    );
+    assert_eq!(
+        frames(&played),
+        input.len() / 2,
+        "no sample added or dropped"
+    );
+    assert!(played.out.iter().all(|s| s.is_finite()));
+    let base = to_floats(&input);
+    let second = 2 * RATE as usize;
+    // On: held under the ceiling.
+    let top = peak(&played.out[..2 * second]) as f64;
+    assert!(top <= ceiling(), "on: the peak is {top}");
+    // Off, once the glide out is heard (the steps wait for the audio queued, under 2 s each): the song as it was
+    // made, every sample, its peaks over the ceiling (the limiter waits at full scale).
+    assert!(
+        played.out[7 * second..11 * second] == base[7 * second..11 * second],
+        "off: the samples are the song's own"
+    );
+    assert!(peak(&played.out[7 * second..11 * second]) as f64 > ceiling());
+    // On again, once heard: the ceiling back down.
+    let top = peak(&played.out[16 * second..]) as f64;
+    assert!(top <= ceiling(), "on again: the peak is {top}");
+    let (step, at) = max_step(&played.out, 2, 1, frames(&played));
+    assert!(
+        step <= 1.2 * max_step(&base, 2, 1, input.len() / 2).0,
         "the largest step is {step} at frame {at}"
     );
 }
@@ -786,8 +970,9 @@ fn the_next_song_and_a_seek_start_with_the_whole_curve() {
     // A seek while the change still waits for its glide: from the seek on, the whole curve.
     let boost = with(Some(correction(BOOST6)), 0.0, 0.0);
     let song = dir.join("song.wav");
-    let input = signal(RATE as usize * 20);
-    write_wav(&song, RATE, &input);
+    // Quiet enough that +6 dB stays under the limiter's ceiling (0.3 to 0.6): the curve is heard as it is.
+    let input = tone(20.0, RATE, &[441.0, 663.0], 0.3);
+    write_wav_channels(&song, RATE, 2, &input);
     let url = served(&[&song]).remove(0);
     let sought = play(
         &library,
@@ -920,7 +1105,7 @@ fn a_filter_above_what_a_song_holds_is_left_out_for_it() {
     let want = 20.0 * chain.gain.log10();
     assert!(
         (level - want).abs() < 0.1,
-        "441 Hz: {level:.3}, the room alone is {want:.3}"
+        "441 Hz: {level:.3}, the preamp alone is {want:.3}"
     );
 }
 
@@ -1103,7 +1288,6 @@ fn in_real_time_the_signal_says_when_the_equalizer_changes_the_samples() {
     let on = within("equalized", 1.5, &|s| {
         s.signal.as_ref().is_some_and(|g| g.equalized)
     });
-    assert_eq!(on.eq.softer_db, 5.0);
     assert_eq!(on.eq.describe.as_deref(), Some("bass +4"));
     player.set_eq(off.clone()).unwrap();
     within("not equalized", 1.5, &|s| {
@@ -1208,60 +1392,141 @@ fn entry(graph: &str) -> String {
     format!("@eq:lavfi=%{}%{graph}", graph.len())
 }
 
+/// A gain of `volume` in front of the limiter, in an `@eq` entry of its own.
+fn raised(volume: f64) -> String {
+    format!(
+        "{},{}",
+        entry(&format!(
+            "volume@up=volume={volume}:precision=double,aformat@out=sample_fmts=fltp"
+        )),
+        eq::LIMIT
+    )
+}
+
 #[test]
-fn the_safety_does_nothing_below_its_threshold_and_holds_an_over_under_full_scale() {
+fn the_limiter_hands_on_every_sample_below_its_ceiling_in_time_and_holds_an_over_under_it() {
     let Some(library) = library() else { return };
-    let dir = scratch("eq-safety");
+    let dir = scratch("eq-limit");
     // The song: 441 Hz at 0.6 (−4.4 dBFS) and 663 Hz at 0.4, so below −0.3 dBFS everywhere.
     let input = signal(RATE as usize * 2);
     let song = dir.join("song.wav");
     write_wav(&song, RATE, &input);
-    let alone = entry(&format!("{},aformat@out=sample_fmts=fltp", eq::SAFETY));
     let played = play(
         &library,
         &dir.join("alone.wav"),
         &[here(&song)],
-        &|p: &Player| p.set_filters_unchecked(&alone),
+        &|p: &Player| p.set_filters_unchecked(eq::LINGER),
         &[],
     );
     assert_eq!(
         played.format,
         (3, 32),
-        "the safety ran: {:?}",
+        "the limiter ran: {:?}",
         played.format
+    );
+    assert_eq!(
+        frames(&played),
+        input.len() / 2,
+        "no sample added or dropped"
     );
     assert!(
         played.out == to_floats(&input),
-        "below its threshold the safety hands on every sample exactly, with no delay and no gain"
+        "below its ceiling the limiter hands on every sample exactly (bit for bit), in time: its look-ahead is \
+         taken back out, and no gain"
     );
-    // Raised 6 dB in front of it, the song goes over full scale (1.2 at its peak, +1.6 dBFS): the safety holds it
-    // under 1, a little over its threshold (20:1 above it).
-    let over = entry(&format!(
-        "volume@up=volume=2.0:precision=double,{},aformat@out=sample_fmts=fltp",
-        eq::SAFETY
-    ));
+
+    // Raised to +6 dBFS in front of it (the left 441 Hz to 1.995, the right 663 Hz to 1.33): held at the ceiling,
+    // never over, every sample a number, nothing added or dropped.
+    let six = 10f64.powf(6.0 / 20.0) / 0.6;
     let played = play(
         &library,
-        &dir.join("over.wav"),
+        &dir.join("six.wav"),
         &[here(&song)],
-        &|p: &Player| p.set_filters_unchecked(&over),
+        &|p: &Player| p.set_filters_unchecked(&raised(six)),
         &[],
     );
-    let top = peak(&played.out);
-    assert!(
-        (0.966..1.0).contains(&top),
-        "an over is held under full scale: the peak is {top}"
+    assert_eq!(
+        frames(&played),
+        input.len() / 2,
+        "no sample added or dropped"
     );
-    // The right channel's 663 Hz (0.8 after the 6 dB, under the threshold) is held down only while the left one is
-    // over: the channels are held together, so the stereo picture does not move.
+    assert!(played.out.iter().all(|s| s.is_finite()), "no NaN");
+    let top = peak(&played.out) as f64;
     assert!(
-        peak(
-            &played.out[1..]
-                .iter()
-                .step_by(2)
-                .copied()
-                .collect::<Vec<_>>()
-        ) < 0.8
+        top <= ceiling() && top > 0.96,
+        "+6 dBFS is held at the ceiling ({}): the peak is {top}",
+        eq::CEILING
+    );
+    println!(
+        "EQ LIMIT +6 dBFS: peak {top:.6} ({:.3} dBFS)",
+        20.0 * top.log10()
+    );
+
+    // Raised 6 dB (the left to 1.2, the right to 0.8, under the ceiling): the right is held down only with the left,
+    // the channels held together, so the stereo picture does not move.
+    let played = play(
+        &library,
+        &dir.join("linked.wav"),
+        &[here(&song)],
+        &|p: &Player| p.set_filters_unchecked(&raised(2.0)),
+        &[],
+    );
+    let right: Vec<f32> = played.out[1..].iter().step_by(2).copied().collect();
+    assert!(
+        peak(&right) < 0.75,
+        "the right is held with the left: {}",
+        peak(&right)
+    );
+    assert!(peak(&played.out) as f64 <= ceiling());
+}
+
+#[test]
+fn a_loud_song_then_silence_through_the_equalizer_and_limiter_gives_numbers_and_dies_out_to_zero() {
+    let Some(library) = library() else { return };
+    let dir = scratch("eq-tail");
+    // Three seconds of the song, then twenty of digital silence, through the Bass look with bass +6 (the slowest
+    // tails: peaks at 31 and 62 Hz and the low shelf).
+    let mut input = signal(RATE as usize * 3);
+    input.resize(input.len() + 2 * 20 * RATE as usize, 0);
+    let song = dir.join("song.wav");
+    write_wav(&song, RATE, &input);
+    let eq = Eq {
+        on: true,
+        bands: eq::built_in()[1].bands,
+        bass: 6.0,
+        look: Some("bass".into()),
+        ..Eq::default()
+    };
+    let played = play(
+        &library,
+        &dir.join("out.wav"),
+        &[here(&song)],
+        &|p: &Player| p.set_eq(eq.clone()).unwrap(),
+        &[],
+    );
+    assert_eq!(
+        frames(&played),
+        input.len() / 2,
+        "no sample added or dropped"
+    );
+    assert!(
+        played.out.iter().all(|s| s.is_finite()),
+        "no NaN or infinity"
+    );
+    let tiny = played
+        .out
+        .iter()
+        .filter(|s| **s != 0.0 && s.abs() < f32::MIN_POSITIVE)
+        .count();
+    let last = played.out.iter().rposition(|s| *s != 0.0).unwrap() / 2;
+    println!(
+        "EQ TAIL: {tiny} subnormal samples (the filters' tail on its way to 0), the last sample not 0 at {:.2} s",
+        last as f64 / RATE as f64
+    );
+    // The filters' tails die out to exact zeros, so nothing runs on in subnormal numbers (slow on some processors).
+    assert!(
+        last < (13 * RATE) as usize,
+        "the silence is exact zeros 10 s after the song: the last sample not 0 is at frame {last}"
     );
 }
 
@@ -1287,8 +1552,8 @@ fn looks_glide_mid_song_and_holding_to_compare_plays_it_flat_at_the_same_loudnes
     };
     let level = bass.compare_db();
     assert!(
-        level < -0.5,
-        "the compare level of Bass with bass +2: {level}"
+        level > 0.5,
+        "the compare level of Bass with bass +2 (the song as it was made plays louder while held): {level}"
     );
     let played = play(
         &library,
@@ -1307,17 +1572,24 @@ fn looks_glide_mid_song_and_holding_to_compare_plays_it_flat_at_the_same_loudnes
         input.len() / 2,
         "no sample added or dropped"
     );
+    // Nothing is made quieter: the song is as loud as the loudest of what it goes through (Vocal, Bass, the hold), and
+    // its steps that much larger, but no larger than that (a click would be).
+    let loudest = [&vocal, &bass]
+        .iter()
+        .flat_map(|e| [441.0, 663.0].map(|hz| expected_db(e, hz, RATE)))
+        .fold(level, f64::max)
+        .max(0.0);
     let (step, at) = max_step(&played.out, 2, 1, frames(&played));
     assert!(
-        step <= 1.2 * own_step(&input),
-        "the largest step is {step} at frame {at} (the song's own: {})",
+        step <= 1.2 * own_step(&input) * 10f32.powf(loudest as f32 / 20.0),
+        "the largest step is {step} at frame {at} (the song's own: {}, the loudest {loudest:.2} dB)",
         own_step(&input)
     );
     assert!(peak(&played.out) < 0.9999, "no sample at full scale");
     let base = to_floats(&input);
     let second = RATE as usize;
     for (c, hz) in [(0, 441.0), (1, 663.0)] {
-        // Held: every filter at 0 dB, the preamp at the compare level, so each tone is that much softer.
+        // Held: every filter at 0 dB, the preamp at the compare level, so each tone is that much louder.
         let held = level_db(&played.out, &base, 2, c, 19 * second, 23 * second);
         assert!(
             (held - level).abs() < 0.05,

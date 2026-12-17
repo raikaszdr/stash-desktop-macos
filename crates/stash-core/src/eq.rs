@@ -4,14 +4,16 @@
 //! listener saves are kept there for every output.
 //!
 //! Off, or nothing set, means no filter at all, so the music reaches the output as it was made. On, the engine's
-//! filter list holds two entries: `@frames`, which hands the music on in frames of 256 samples and is never taken out
-//! mid-song, and `@eq`: a preamp that glides, the ten bands' filters, the Bass and Treble shelves, the correction's
-//! filters, a safety for the rare peak that still goes over, and float out. The preamp leaves room for the boosts, so
-//! nothing clips on the way.
+//! filter list holds three entries: `@frames`, which hands the music on in float frames of 256 samples; `@eq`: a
+//! preamp that glides (at 1, unless the correction's file brings its own preamp down, or while held to compare), the
+//! ten bands' filters, the Bass and Treble shelves, the correction's filters, and float out; and `@limit`, a look-ahead
+//! limiter that holds only the peaks a boost takes over −0.3 dBFS and hands every other sample on exactly. Nothing is
+//! made quieter to leave room: a boost is louder, as on any equalizer, and the limiter keeps it from clipping.
+//! `@frames` and `@limit` hold audio, so neither is taken out mid-song.
 //!
-//! A change while a song plays glides in through the filters' own commands, in an order that never outruns that room;
-//! another correction goes through flat, where the entry can be swapped without a sound. Everything here is worked out
-//! on paper: the player carries the steps out.
+//! A change while a song plays glides in through the filters' own commands; another correction goes through flat,
+//! where the entry can be swapped without a sound. Everything here is worked out on paper: the player carries the steps
+//! out.
 
 use std::collections::BTreeMap;
 use std::f64::consts::{LN_2, PI, SQRT_2};
@@ -77,17 +79,26 @@ pub const BUILT_IN: [(&str, &str, [f64; 10]); 6] = [
         [4.0, 3.5, 2.0, 0.5, 0.0, 0.0, 0.0, 1.0, 2.0, 2.5],
     ),
 ];
-/// The safety after every filter: FFmpeg's `acompressor` as a peak catcher with no delay. Below −0.3 dBFS
-/// (threshold 0.966051) its gain is exactly 1 (a hard knee, knee 1), so it does nothing there; above, it holds the
-/// peak down 20 to 1 from the very sample that goes over (attack 0.01 ms is instant at every rate), lets go over about
-/// 12 ms (release 50), and adds no gain of its own (makeup 1). Cuts alone leave no room, and a cut can still lift a
-/// very loud peak a little above full scale (the phases move): this catches it. It is in the entry, so it is in the
-/// path only while the equalizer changes something.
-pub const SAFETY: &str = "acompressor@safety=level_in=1:threshold=0.966051:ratio=20:attack=0.01:release=50:makeup=1:knee=1:link=maximum:detection=peak:mix=1";
-/// Where the safety starts to act, in dBFS.
-pub const SAFETY_DBFS: f64 = -0.3;
-/// The room kept above the curve's highest point, in dB (experiment X11 sets it).
-pub const MARGIN_DB: f64 = 1.0;
+/// The limiter after every filter, the list's last entry (`@limit`): FFmpeg's `alimiter`, a true look-ahead limiter.
+/// It looks 5 ms ahead (attack 5) and brings the gain down over those 5 ms, so a peak that a boost takes over the
+/// ceiling (−0.3 dBFS, `limit=0.966051`) comes out at the ceiling, never over it; it lets go over 80 ms (release 80:
+/// measured, 80 ms has less distortion on a bass boost than 50 and keeps more level than 100). It adds no level of its
+/// own (`level=0`: no auto level, no makeup), holds the channels together (one gain, from the loudest), and takes its
+/// own delay back out (`latency=1`), so the music comes out in time, sample for sample; below the ceiling every sample
+/// comes out exactly as it went in. Its auto release (`asc`) measured the same as without, so it is off. It ends in
+/// float. The equalizer's commands never reach it: its ceiling alone is changed, by `ceiling`.
+pub const LIMIT: &str = "@limit:lavfi=%131%alimiter@ceiling=level_in=1:level_out=1:limit=0.966051:attack=5:release=80:asc=0:level=0:latency=1,aformat@limited=sample_fmts=fltp";
+/// The label of the limiter's entry, and the limiter in it, for its commands.
+pub const LIMIT_LABEL: &str = "limit";
+pub const LIMITER: &str = "alimiter@ceiling";
+/// Where the limiter holds the peaks, in dBFS, and as the sample value written in `LIMIT`.
+pub const CEILING_DBFS: f64 = -0.3;
+pub const CEILING: &str = "0.966051";
+/// The ceiling of the limiter left alone in the list once the equalizer has gone mid-song (see `LINGER`): full scale,
+/// which no sample of a song as it was made goes over (16 and 24-bit music never reaches it), so it changes nothing.
+pub const FULL_SCALE: &str = "1";
+/// The most the compare level may raise or lower the song while held, in dB.
+pub const COMPARE_MOST: f64 = 12.0;
 /// The most filters a correction holds.
 pub const MOST_FILTERS: usize = 31;
 /// The largest equalizer file read, in bytes.
@@ -95,8 +106,15 @@ pub const FILE_MOST: u64 = 64 * 1024;
 /// The name of the engine's filter entry the commands go to (`af-command eq …`).
 pub const LABEL: &str = "eq";
 /// The first entry of the filter list: fixed frames of 256 samples and no padding, so the glide is smooth and the same
-/// for every codec. It is an entry of its own, so swapping `@eq` never frees the samples it holds.
-pub const FRAMES: &str = "@frames:lavfi=%22%asetnsamples=n=256:p=0";
+/// for every codec, in 32-bit float whatever the codec gives (16 and 24-bit samples fit exactly, as `@eq` makes them
+/// float anyway), so the
+/// entries after it always take the same format with or without `@eq` (the engine builds an entry again when its
+/// input's format changes: the limiter would lose the ceiling sent to it). It is an entry of its own, so swapping
+/// `@eq` never frees the samples it holds.
+pub const FRAMES: &str = "@frames:lavfi=%54%asetnsamples=n=256:p=0,aformat@framed=sample_fmts=fltp";
+/// What stays in the list when the equalizer goes mid-song: the frames and the limiter, which hold audio (taking the
+/// limiter out would drop the 5 ms it looks ahead: a click). The next seam (the next song, a seek) clears them.
+pub const LINGER: &str = "@frames:lavfi=%54%asetnsamples=n=256:p=0,aformat@framed=sample_fmts=fltp,@limit:lavfi=%131%alimiter@ceiling=level_in=1:level_out=1:limit=0.966051:attack=5:release=80:asc=0:level=0:latency=1,aformat@limited=sample_fmts=fltp";
 
 /// The most lines an equalizer file has.
 const LINES_MOST: usize = 2000;
@@ -106,7 +124,7 @@ const BOOST_MOST: f64 = 24.0;
 const PREAMP_MOST: f64 = 60.0;
 /// The slope Equalizer APO gives a shelf that names neither a Q nor a slope.
 const SHELF_SLOPE: f64 = 0.9;
-/// The rates the room is worked out at; the largest need is taken, so the level is the same for every file.
+/// The rates a file's highest boost is worked out at (`peak_of`), the largest taken.
 const RATES: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
 /// A filter at or above this share of a file's rate is left out for that file.
 const NYQUIST_SHARE: f64 = 0.49;
@@ -417,15 +435,16 @@ impl Eq {
     }
 
     /// The compare level L, in dB: how loud the curve as played is for music with as much in each octave as in the
-    /// next. The curve C(f) (every filter played at 48 kHz, less the room) is taken on the 1/12-octave grid from 20 Hz
-    /// (`compare_grid`), and L = 10·log10 of the mean of 10^(C/10); never above 0. Held to compare, the filters go
-    /// flat and the preamp goes to L, so the song without the equalizer is as loud as with it. 0 when flat.
+    /// next. The curve C(f) (every filter played at 48 kHz, and the file's own preamp, `preamp_db`) is taken on the
+    /// 1/12-octave grid from 20 Hz (`compare_grid`), and L = 10·log10 of the mean of 10^(C/10), held to ±12
+    /// (`COMPARE_MOST`). Held to compare, the filters go flat and the preamp goes to L, so the song without the
+    /// equalizer is as loud as with it: louder than as it was made when the curve boosts (L above 0), through the same
+    /// limiter. 0 when flat.
     pub fn compare_db(&self) -> f64 {
         if self.is_flat() {
             return 0.0;
         }
-        let room = self.room_db();
-        // The chain at 48 kHz (48 kHz is one of the room's rates, so its room is `room_db`).
+        let preamp = self.preamp_db();
         let filters: Vec<Biquad> = self
             .slots()
             .iter()
@@ -436,53 +455,24 @@ impl Eq {
         let power = grid
             .iter()
             .map(|&hz| {
-                let c = filters.iter().map(|f| f.db_at(hz, SOLVE_RATE)).sum::<f64>() - room;
+                let c = filters.iter().map(|f| f.db_at(hz, SOLVE_RATE)).sum::<f64>() + preamp;
                 10f64.powf(c / 10.0)
             })
             .sum::<f64>()
             / grid.len() as f64;
-        (10.0 * power.log10()).min(0.0)
+        (10.0 * power.log10()).clamp(-COMPARE_MOST, COMPARE_MOST)
     }
 
-    /// The highest point of the whole curve, in dB (see `peak_of`); 0 when flat.
-    pub fn peak_db(&self) -> f64 {
+    /// The preamp played in front of the filters, in dB: the correction's own when its file brings the sound down
+    /// (0 or below; a file's positive preamp is not applied). Nothing else makes the sound quieter: the bands, Bass
+    /// and Treble are heard as set, and the limiter holds what goes over. 0 when flat or with no correction.
+    pub fn preamp_db(&self) -> f64 {
         if self.is_flat() {
             return 0.0;
         }
-        let bands: Vec<Band> = self.slots().into_iter().map(|s| s.band).collect();
-        peak_of(&bands)
-    }
-
-    /// How many dB softer Stash plays to leave room for the boosts: the peak and the margin, or the file's own preamp
-    /// when that asks for more. 0 when flat or when nothing is raised; a positive preamp is not applied.
-    pub fn room_db(&self) -> f64 {
-        if self.is_flat() {
-            return 0.0;
-        }
-        let peak = self.peak_db();
-        let for_boosts = if peak > 0.05 { peak + MARGIN_DB } else { 0.0 };
-        let preamp = self.correction.as_ref().map_or(0.0, |c| -c.preamp_db);
-        for_boosts.max(preamp).max(0.0)
-    }
-
-    /// The room in a file of `rate` Hz: the room every song gets (`room_db`, the same level at every usual rate), or
-    /// more in a file of another rate whose own curve rises higher (a low rate leaves out a cut above it that held a
-    /// boost down).
-    fn room_for(&self, rate: Option<u32>) -> f64 {
-        let room = self.room_db();
-        let Some(rate) = rate.map(f64::from) else {
-            return room;
-        };
-        if self.is_flat() || RATES.contains(&rate) {
-            return room;
-        }
-        let bands: Vec<Band> = self.slots().into_iter().map(|s| s.band).collect();
-        let peak = peak_at(&bands, rate);
-        if peak > 0.05 {
-            room.max(peak + MARGIN_DB)
-        } else {
-            room
-        }
+        self.correction
+            .as_ref()
+            .map_or(0.0, |c| c.preamp_db.min(0.0))
     }
 
     /// The equalizer in a few words, for the badge: "Warm, bass +2, Sennheiser HD 650" (the look, or "your curve" for
@@ -512,9 +502,9 @@ impl Eq {
         Some(words.join(", "))
     }
 
-    /// Everything set, switched on or not, as an Equalizer APO file: the room as the preamp, then every filter that
-    /// changes something, in the order Stash plays them (the ten bands at their solved gains, Bass, Treble, the
-    /// correction). Stash and Equalizer APO read it back as the same curve.
+    /// Everything set, switched on or not, as an Equalizer APO file: the preamp Stash plays (`preamp_db`), then every
+    /// filter that changes something, in the order Stash plays them (the ten bands at their solved gains, Bass,
+    /// Treble, the correction). Stash and Equalizer APO read it back as the same curve.
     pub fn apo_text(&self) -> String {
         let on = Eq {
             on: true,
@@ -522,7 +512,7 @@ impl Eq {
         };
         let mut lines = vec![
             "# Stash equalizer".to_string(),
-            format!("Preamp: {} dB", apo_number(-on.room_db())),
+            format!("Preamp: {} dB", apo_number(on.preamp_db())),
         ];
         let filters = on.slots().into_iter().filter(|s| s.band.db != 0.0);
         for (n, slot) in filters.enumerate() {
@@ -745,7 +735,7 @@ impl Slot {
     }
 
     /// The filter as the graph writes it, in 64-bit floats. The width and the gain have nine decimals, so a solved
-    /// gain and the bands' Q of √2 play as worked out (to 1e-9), and the room worked out for them holds.
+    /// gain and the bands' Q of √2 play as worked out (to 1e-9).
     fn filter(&self) -> String {
         let (t, w) = match self.band.width {
             Width::Q(q) => ("q", q),
@@ -784,14 +774,15 @@ impl Chain {
             .filter(|s| rate.is_none_or(|rate| holds(f64::from(rate), s.band.hz)))
             .collect();
         Some(Chain {
-            gain: 10f64.powf(-eq.room_for(rate) / 20.0),
+            gain: 10f64.powf(eq.preamp_db() / 20.0),
             slots,
         })
     }
 
     /// The chain while the listener holds to compare: the same filters, every one at 0 dB, and the preamp at the
-    /// compare level (`Eq::compare_db`), so the song without the equalizer is as loud as with it. It has the plan's
-    /// shape, so it is reached and left by commands alone. None when flat.
+    /// compare level (`Eq::compare_db`), so the song without the equalizer is as loud as with it (louder than as it
+    /// was made when the curve boosts; the limiter holds what that takes over). It has the plan's shape, so it is
+    /// reached and left by commands alone. None when flat.
     pub fn compare(eq: &Eq, rate: Option<u32>) -> Option<Chain> {
         let plan = Chain::plan(eq, rate)?;
         Some(Chain {
@@ -825,8 +816,7 @@ impl Chain {
             })
     }
 
-    /// The `@eq` entry: the gliding preamp, the filters, the safety (`SAFETY`) and float out, in mpv's length quoting
-    /// ("%<bytes>%").
+    /// The `@eq` entry: the gliding preamp, the filters and float out, in mpv's length quoting ("%<bytes>%").
     pub fn entry(&self) -> String {
         let mut graph = format!(
             "volume@pre=volume='{}':eval=frame:precision=double",
@@ -836,15 +826,13 @@ impl Chain {
             graph.push(',');
             graph.push_str(&slot.filter());
         }
-        graph.push(',');
-        graph.push_str(SAFETY);
         graph.push_str(",aformat@out=sample_fmts=fltp");
         format!("@eq:lavfi=%{}%{graph}", graph.len())
     }
 
-    /// The whole filter list: the frames, then the entry.
+    /// The whole filter list: the frames, the entry, then the limiter.
     pub fn af(&self) -> String {
-        format!("{FRAMES},{}", self.entry())
+        format!("{FRAMES},{},{LIMIT}", self.entry())
     }
 }
 
@@ -858,12 +846,25 @@ pub fn glide(gain: f64) -> String {
     )
 }
 
-/// A command to one filter of the `@eq` entry: `["af-command", LABEL, command, argument, target]`.
+/// A command to one filter of an entry of the list: `["af-command", label, command, argument, target]` (the label
+/// `LABEL` for the equalizer's filters, `LIMIT_LABEL` for the limiter).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cmd {
+    pub label: &'static str,
     pub command: &'static str,
     pub argument: String,
     pub target: String,
+}
+
+/// The limiter's ceiling as a command: `CEILING` while the equalizer is in the list, `FULL_SCALE` while the limiter
+/// stays alone (`LINGER`).
+pub fn ceiling(value: &str) -> Cmd {
+    Cmd {
+        label: LIMIT_LABEL,
+        command: "limit",
+        argument: value.to_string(),
+        target: LIMITER.to_string(),
+    }
 }
 
 /// One step of a change, for the player to carry out in order.
@@ -877,16 +878,16 @@ pub enum Step {
     Wait(f64),
 }
 
-/// The steps from the chain playing to another, so that no moment between is louder than the room allows:
+/// The steps from the chain playing to another, so that nothing is heard but the change itself:
 /// - from none, the new one is written at flat (which passes the music through as it came in), then glided to;
-/// - to none, the chain glides to flat and is then taken out, leaving the frames;
+/// - to none, the chain glides to flat and is then taken out, leaving the frames and the limiter (`LINGER`);
 /// - to the same shape, by commands alone (see `steps`), sending only what changes;
 /// - to another shape, through flat: down to it, the new one written at flat, then up to it.
 pub fn transition(from: Option<&Chain>, to: Option<&Chain>) -> Vec<Step> {
     match (from, to) {
         (None, None) => Vec::new(),
         (None, Some(b)) => [vec![Step::Write(b.flat().af())], steps(&b.flat(), b)].concat(),
-        (Some(a), None) => [to_flat(a), vec![Step::Write(FRAMES.to_string())]].concat(),
+        (Some(a), None) => [to_flat(a), vec![Step::Write(LINGER.to_string())]].concat(),
         (Some(a), Some(b)) if a.same_shape(b) => steps(a, b),
         (Some(a), Some(b)) => [
             to_flat(a),
@@ -908,27 +909,11 @@ fn to_flat(a: &Chain) -> Vec<Step> {
 
 /// From `a` to `b` of the same shape: a preamp that falls goes first and is waited for; then the filters, those whose
 /// gain falls before those whose gain rises; then, after a wait, a preamp that rises. A peak's dB, and a gentle
-/// shelf's, only grows with its gain and the dBs add, so every moment between stays at or below the higher of the two
-/// curves while the preamp is at the lower of the two gains. A steep shelf (a Q above 1/√2, a slope above 1) has a
-/// bump on its far side that grows as its gain falls, so a moment between can rise above both curves: the preamp
-/// then goes lower still while the filters change, as low as the highest of those moments needs.
+/// shelf's, only grows with its gain and the dBs add, so every moment between stays at or below the louder of the two
+/// ends; whatever goes over full scale on the way, the limiter holds.
 fn steps(a: &Chain, b: &Chain) -> Vec<Step> {
     let changes = filter_changes(a, b);
-    let mut low = a.gain.min(b.gain);
-    if changes.iter().any(|(_, y)| bumpy(&y.band)) {
-        let mut slots = a.slots.clone();
-        let mut worst = f64::NEG_INFINITY;
-        for (x, y) in &changes {
-            if let Some(slot) = slots.iter_mut().find(|s| s.id == x.id) {
-                slot.band.db = y.band.db;
-            }
-            let bands: Vec<Band> = slots.iter().map(|s| s.band).collect();
-            worst = worst.max(peak_of(&bands));
-        }
-        if worst > 0.05 {
-            low = low.min(10f64.powf(-(worst + MARGIN_DB) / 20.0));
-        }
-    }
+    let low = a.gain.min(b.gain);
     let mut out = Vec::new();
     if fixed(low, 9) != fixed(a.gain, 9) && low < a.gain {
         out.push(Step::Send(vec![preamp_to(low)]));
@@ -949,17 +934,6 @@ fn steps(a: &Chain, b: &Chain) -> Vec<Step> {
     out
 }
 
-/// A shelf steep enough to have a bump (a Q above 1/√2 by more than Bass's and Treble's 0.71, a slope above 1, or a
-/// width in octaves): its dB does not only grow with its gain.
-fn bumpy(band: &Band) -> bool {
-    band.kind != Kind::Peak
-        && match band.width {
-            Width::Q(q) => q > 0.72,
-            Width::Slope(s) => s > 1.0,
-            Width::Octaves(_) => true,
-        }
-}
-
 /// The filters whose gain changes from `a` to `b`, as they are in each: those that fall, then those that rise.
 fn filter_changes<'a>(a: &'a Chain, b: &'a Chain) -> Vec<(&'a Slot, &'a Slot)> {
     let changed: Vec<(&Slot, &Slot)> = a
@@ -975,6 +949,7 @@ fn filter_changes<'a>(a: &'a Chain, b: &'a Chain) -> Vec<(&'a Slot, &'a Slot)> {
 
 fn preamp_to(gain: f64) -> Cmd {
     Cmd {
+        label: LABEL,
         command: "volume",
         argument: glide(gain),
         target: "volume@pre".to_string(),
@@ -983,6 +958,7 @@ fn preamp_to(gain: f64) -> Cmd {
 
 fn gain_to(slot: &Slot) -> Cmd {
     Cmd {
+        label: LABEL,
         command: "g",
         argument: fixed(slot.band.db, DECIMALS),
         target: slot.target(),
@@ -2236,7 +2212,7 @@ mod tests {
     }
 
     #[test]
-    fn flat_means_nothing_and_the_room_follows_the_peak() {
+    fn flat_means_nothing_and_only_a_file_s_own_preamp_lowers_the_sound() {
         let six = made_up(vec![pk(1000.0, 6.0, 1.41)], 0.0);
         let off = Eq {
             correction: Some(six.clone()),
@@ -2244,33 +2220,52 @@ mod tests {
             ..Eq::default()
         };
         assert!(off.is_flat());
-        assert_eq!(
-            (off.peak_db(), off.room_db(), off.describe(&[])),
-            (0.0, 0.0, None)
-        );
+        assert_eq!((off.preamp_db(), off.describe(&[])), (0.0, None));
         assert_eq!(Chain::plan(&off, Some(44_100)), None);
         assert!(on(None, 0.0, 0.0).is_flat());
-        // A peak's dB at its own frequency is its gain exactly (|H(e^jw0)| = A² in the cookbook), and that
-        // frequency is among the points: +6 peaks at 6, and the room adds the margin of 1.
+        // Boosts are heard as set, never made quieter to leave room: +6 at 1 kHz, More bass, every band +6, the most a
+        // curve can ask all play at a preamp of 1, at every rate.
         let one = on(Some(six.clone()), 0.0, 0.0);
-        assert!((one.peak_db() - 6.0).abs() < 0.01 && (one.room_db() - 7.0).abs() < 0.01);
-        // dBs add: two alike peaks are 12 at their frequency.
-        let two = made_up(vec![pk(1000.0, 6.0, 1.41), pk(1000.0, 6.0, 1.41)], 0.0);
-        assert!((on(Some(two), 0.0, 0.0).peak_db() - 12.0).abs() < 0.01);
-        // More bass is a +4 dB low shelf, whose whole gain is reached at 0 Hz.
-        let bass = on(None, 4.0, 0.0);
-        assert!((bass.peak_db() - 4.0).abs() < 0.01 && (bass.room_db() - 5.0).abs() < 0.01);
-        // Cuts only leave nothing to make room for.
+        let mut boosts = vec![one.clone(), on(None, 4.0, 0.0), bands([6.0; 10])];
+        boosts.push(Eq {
+            bass: 6.0,
+            treble: 6.0,
+            ..bands([12.0; 10])
+        });
+        for eq in &boosts {
+            assert_eq!(eq.preamp_db(), 0.0, "{eq:?}");
+            for rate in [
+                None,
+                Some(22_050),
+                Some(44_100),
+                Some(48_000),
+                Some(192_000),
+            ] {
+                assert_eq!(
+                    Chain::plan(eq, rate).unwrap().gain,
+                    1.0,
+                    "{eq:?} at {rate:?}"
+                );
+            }
+        }
+        // Cuts the same.
         let cuts = made_up(vec![pk(1000.0, -6.0, 1.41), pk(3000.0, -2.0, 2.0)], 0.0);
-        assert_eq!(on(Some(cuts), -4.0, -3.0).room_db(), 0.0);
-        // A file's preamp is the room when it asks for more: −10 against a peak of 6.2 (and the margin, 7.2) is 10.
+        assert_eq!(on(Some(cuts), -4.0, -3.0).preamp_db(), 0.0);
+        // A file's own preamp is the file's: −10 is played as −10, whatever its filters.
         let preamp = on(Some(made_up(vec![pk(1000.0, 6.2, 1.41)], -10.0)), 0.0, 0.0);
-        assert!((preamp.peak_db() - 6.2).abs() < 0.01 && (preamp.room_db() - 10.0).abs() < 1e-9);
-        // A positive preamp is not applied: +3 leaves +6's room at 7, and a cut's at 0.
+        assert_eq!(preamp.preamp_db(), -10.0);
+        assert_eq!(
+            Chain::plan(&preamp, Some(44_100)).unwrap().gain,
+            10f64.powf(-10.0 / 20.0)
+        );
+        // A positive preamp is not applied.
         let louder = on(Some(made_up(vec![pk(1000.0, 6.0, 1.41)], 3.0)), 0.0, 0.0);
-        assert!((louder.room_db() - 7.0).abs() < 0.01);
-        let cut = on(Some(made_up(vec![pk(1000.0, -6.0, 1.41)], 3.0)), 0.0, 0.0);
-        assert_eq!(cut.room_db(), 0.0);
+        assert_eq!(louder.preamp_db(), 0.0);
+        // The file's highest boost is still worked out (a file that boosts more than Stash takes is refused): +6
+        // peaks at 6 (a peak's dB at its own frequency is its gain exactly), and two alike add to 12.
+        assert!((peak_of(&six.bands) - 6.0).abs() < 0.01);
+        let two = [pk(1000.0, 6.0, 1.41), pk(1000.0, 6.0, 1.41)];
+        assert!((peak_of(&two) - 12.0).abs() < 0.01);
         // In words.
         assert_eq!(one.describe(&[]).as_deref(), Some("Test Phones"));
         let more = on(Some(six), 4.0, 0.0);
@@ -2322,7 +2317,9 @@ mod tests {
             (chain.slots[10].band.db, chain.slots[11].band.db),
             (V1_TONE_DB.0, 0.0)
         );
-        assert_eq!(chain.gain, 10f64.powf(-eq.room_db() / 20.0));
+        // The file's preamp of −4 is played; nothing else lowers the sound.
+        assert_eq!(eq.preamp_db(), -4.0);
+        assert_eq!(chain.gain, 10f64.powf(-4.0 / 20.0));
         // The shape is the filters, whatever their gains and the preamp.
         let other = Correction {
             preamp_db: -9.0,
@@ -2351,23 +2348,23 @@ mod tests {
 
     #[test]
     fn the_strings_mpv_reads_are_exact() {
-        // More bass alone: its shelf's whole +4 dB is reached at 0 Hz, and its Q of 0.71 (a hair above 1/√2) rises a
-        // hair above that just past the corner, so the room is 5.00007 dB and the preamp "0.562337116". The ten bands
-        // are there at 0 dB, which passes the music through exactly. The graph after "%1073%" is 1073 bytes: the
-        // preamp 19 + 123 (the glide with an 11-character gain) + 29, the bands 604, the shelves 61 and 65, the safety
-        // 130, aformat 28, and 14 commas.
+        // More bass alone: a +4 dB shelf, heard as set, so the preamp is 1. The ten bands are there at 0 dB, which
+        // passes the music through exactly. The graph after "%942%" is 942 bytes: the preamp 19 + 123 (the glide with
+        // an 11-character gain) + 29, the bands 604, the shelves 61 and 65, aformat 28, and 13 commas. The limiter's
+        // entry comes last.
         let more_bass = Chain::plan(&on(None, 4.0, 0.0), Some(44_100)).unwrap();
+        assert_eq!(more_bass.gain, 1.0);
         assert_eq!(
             more_bass.af(),
-            "@frames:lavfi=%22%asetnsamples=n=256:p=0,@eq:lavfi=%1073%volume@pre=volume='if(isnan(volume)+lte(abs(0.562337116-volume),1024/sample_rate),0.562337116,volume+1024/sample_rate*sgn(0.562337116-volume))':eval=frame:precision=double,equalizer@g0=f=31.250:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g1=f=62.500:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g2=f=125.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g3=f=250.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g4=f=500.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g5=f=1000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g6=f=2000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g7=f=4000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g8=f=8000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g9=f=16000.000:t=q:w=1.414213562:g=0.000000000:r=f64,lowshelf@bass=f=105.000:t=q:w=0.710000000:g=4.000000000:r=f64,highshelf@treble=f=6000.000:t=q:w=0.710000000:g=0.000000000:r=f64,acompressor@safety=level_in=1:threshold=0.966051:ratio=20:attack=0.01:release=50:makeup=1:knee=1:link=maximum:detection=peak:mix=1,aformat@out=sample_fmts=fltp"
+            "@frames:lavfi=%54%asetnsamples=n=256:p=0,aformat@framed=sample_fmts=fltp,@eq:lavfi=%942%volume@pre=volume='if(isnan(volume)+lte(abs(1.000000000-volume),1024/sample_rate),1.000000000,volume+1024/sample_rate*sgn(1.000000000-volume))':eval=frame:precision=double,equalizer@g0=f=31.250:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g1=f=62.500:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g2=f=125.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g3=f=250.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g4=f=500.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g5=f=1000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g6=f=2000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g7=f=4000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g8=f=8000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g9=f=16000.000:t=q:w=1.414213562:g=0.000000000:r=f64,lowshelf@bass=f=105.000:t=q:w=0.710000000:g=4.000000000:r=f64,highshelf@treble=f=6000.000:t=q:w=0.710000000:g=0.000000000:r=f64,aformat@out=sample_fmts=fltp,@limit:lavfi=%131%alimiter@ceiling=level_in=1:level_out=1:limit=0.966051:attack=5:release=80:asc=0:level=0:latency=1,aformat@limited=sample_fmts=fltp"
         );
-        // A cut alone needs no room: the preamp is 1. Its graph is 1136 bytes (the peak's 62 and one more comma).
+        // A cut alone: the preamp is 1 too. Its graph is 1005 bytes (the peak's 62 and one more comma).
         let cut = made_up(vec![pk(1000.0, -3.0, 1.41)], 0.0);
         let cut = Chain::plan(&on(Some(cut), 0.0, 0.0), Some(44_100)).unwrap();
         assert_eq!(cut.gain, 1.0);
         assert_eq!(
             cut.af(),
-            "@frames:lavfi=%22%asetnsamples=n=256:p=0,@eq:lavfi=%1136%volume@pre=volume='if(isnan(volume)+lte(abs(1.000000000-volume),1024/sample_rate),1.000000000,volume+1024/sample_rate*sgn(1.000000000-volume))':eval=frame:precision=double,equalizer@g0=f=31.250:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g1=f=62.500:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g2=f=125.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g3=f=250.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g4=f=500.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g5=f=1000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g6=f=2000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g7=f=4000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g8=f=8000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g9=f=16000.000:t=q:w=1.414213562:g=0.000000000:r=f64,lowshelf@bass=f=105.000:t=q:w=0.710000000:g=0.000000000:r=f64,highshelf@treble=f=6000.000:t=q:w=0.710000000:g=0.000000000:r=f64,equalizer@c0=f=1000.000:t=q:w=1.410000000:g=-3.000000000:r=f64,acompressor@safety=level_in=1:threshold=0.966051:ratio=20:attack=0.01:release=50:makeup=1:knee=1:link=maximum:detection=peak:mix=1,aformat@out=sample_fmts=fltp"
+            "@frames:lavfi=%54%asetnsamples=n=256:p=0,aformat@framed=sample_fmts=fltp,@eq:lavfi=%1005%volume@pre=volume='if(isnan(volume)+lte(abs(1.000000000-volume),1024/sample_rate),1.000000000,volume+1024/sample_rate*sgn(1.000000000-volume))':eval=frame:precision=double,equalizer@g0=f=31.250:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g1=f=62.500:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g2=f=125.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g3=f=250.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g4=f=500.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g5=f=1000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g6=f=2000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g7=f=4000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g8=f=8000.000:t=q:w=1.414213562:g=0.000000000:r=f64,equalizer@g9=f=16000.000:t=q:w=1.414213562:g=0.000000000:r=f64,lowshelf@bass=f=105.000:t=q:w=0.710000000:g=0.000000000:r=f64,highshelf@treble=f=6000.000:t=q:w=0.710000000:g=0.000000000:r=f64,equalizer@c0=f=1000.000:t=q:w=1.410000000:g=-3.000000000:r=f64,aformat@out=sample_fmts=fltp,@limit:lavfi=%131%alimiter@ceiling=level_in=1:level_out=1:limit=0.966051:attack=5:release=80:asc=0:level=0:latency=1,aformat@limited=sample_fmts=fltp"
         );
         // Far ends of what a filter may be, and every width.
         let far = made_up(
@@ -2381,7 +2378,7 @@ mod tests {
         let far = Chain::plan(&on(Some(far), -4.0, 3.0), Some(192_000)).unwrap();
         for chain in [&more_bass, &cut, &far] {
             // %n% is the byte count of what follows it, in each entry.
-            for entry in [FRAMES.to_string(), chain.entry()] {
+            for entry in [FRAMES.to_string(), chain.entry(), LIMIT.to_string()] {
                 let (_, rest) = entry.split_once(":lavfi=%").unwrap();
                 let (n, graph) = rest.split_once('%').unwrap();
                 assert_eq!(n.parse::<usize>().unwrap(), graph.len(), "{entry}");
@@ -2391,7 +2388,26 @@ mod tests {
                 no_exponent(&af) && !af.contains('[') && !af.contains(']'),
                 "{af}"
             );
+            assert!(af.starts_with(&format!("{FRAMES},")) && af.ends_with(&format!(",{LIMIT}")));
         }
+        // What stays when the equalizer goes mid-song is the list's first and last entries, as they are written with
+        // it, so the engine keeps both (it keeps an entry written the same way); the limiter's ceiling is the one in
+        // its entry, and its commands go to it by name.
+        assert_eq!(LINGER, format!("{FRAMES},{LIMIT}"));
+        assert!(
+            LIMIT.contains(&format!("{LIMITER}=")) && LIMIT.contains(&format!("limit={CEILING}:"))
+        );
+        assert!(LIMIT.starts_with(&format!("@{LIMIT_LABEL}:")));
+        assert!((10f64.powf(CEILING_DBFS / 20.0) - CEILING.parse::<f64>().unwrap()).abs() < 1e-6);
+        assert_eq!(
+            ceiling(FULL_SCALE),
+            Cmd {
+                label: "limit",
+                command: "limit",
+                argument: "1".into(),
+                target: "alimiter@ceiling".into()
+            }
+        );
         assert!(no_exponent(&glide(1e-12)) && glide(1e-12).contains("0.000000000-volume"));
         for zero in [-0.0, -1e-7, 1e-7] {
             assert_eq!(fixed(zero, 3), "0.000");
@@ -2399,16 +2415,39 @@ mod tests {
         assert_eq!(fixed(-4.0, 3), "-4.000");
     }
 
+    /// The highest point of a chain's curve through its preamp, in dB (0 for none: the music as it was made).
+    fn loudest(slots: &[Slot], gain: f64) -> f64 {
+        let bands: Vec<Band> = slots.iter().map(|s| s.band).collect();
+        let peak = if bands.is_empty() {
+            0.0
+        } else {
+            peak_of(&bands)
+        };
+        peak + 20.0 * gain.log10()
+    }
+
     /// Plays `steps` from `from` on paper. After each command it checks that the curve as it stands, through the
-    /// preamp in effect, stays the margin below full scale wherever it raises the sound; a glide's gain is in effect
-    /// at the larger of its two ends until a wait as long as the glide. At the end it checks the chain is `to`.
+    /// preamp in effect, rises no higher than the louder of the two ends (`check`: a steep shelf's bump between them
+    /// is the limiter's); a glide's gain is in effect at the larger of its two ends until a wait as long as the glide.
+    /// At the end it checks the chain is `to`.
     fn play_on_paper(from: Option<&Chain>, to: Option<&Chain>, steps: &[Step]) {
+        play_on_paper_checked(from, to, steps, true);
+    }
+
+    fn play_on_paper_checked(
+        from: Option<&Chain>,
+        to: Option<&Chain>,
+        steps: &[Step],
+        check: bool,
+    ) {
+        let ends = |c: Option<&Chain>| c.map_or(0.0, |c| loudest(&c.slots, c.gain));
+        let most = ends(from).max(ends(to));
         let mut slots: Vec<Slot> = from.map(|c| c.slots.clone()).unwrap_or_default();
         let mut gain = from.map_or(1.0, |c| c.gain);
         let mut gliding_from: Option<f64> = None;
         for step in steps {
             match step {
-                Step::Write(af) if af == FRAMES => {
+                Step::Write(af) if af == LINGER => {
                     (slots, gain, gliding_from) = (Vec::new(), 1.0, None)
                 }
                 Step::Write(af) => {
@@ -2447,15 +2486,13 @@ mod tests {
                             assert_eq!((cmd.command, &cmd.target), ("g", &slot.target()));
                             slot.band.db = cmd.argument.parse().unwrap();
                         }
-                        let bands: Vec<Band> = slots.iter().map(|s| s.band).collect();
-                        let peak = peak_of(&bands);
+                        assert_eq!(cmd.label, LABEL, "{cmd:?}");
                         let in_effect = gliding_from.map_or(gain, |before| before.max(gain));
-                        if peak > 0.05 {
-                            assert!(
-                                peak + 20.0 * in_effect.log10() <= -MARGIN_DB + 1e-6,
-                                "after {cmd:?}: a peak of {peak} dB through {in_effect}"
-                            );
-                        }
+                        let now = loudest(&slots, in_effect);
+                        assert!(
+                            !check || now <= most + 1e-6,
+                            "after {cmd:?}: {now} dB, louder than both ends ({most} dB)"
+                        );
                     }
                 }
             }
@@ -2476,7 +2513,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_glide_in_without_outrunning_the_room() {
+    fn changes_glide_in_and_out_in_order() {
         let plan = |eq: &Eq| Chain::plan(eq, Some(44_100)).unwrap();
         let check = |from: Option<&Chain>, to: Option<&Chain>| {
             let steps = transition(from, to);
@@ -2484,21 +2521,51 @@ mod tests {
             steps
         };
         let pre = |chain: &Chain| Cmd {
+            label: LABEL,
             command: "volume",
             argument: glide(chain.gain),
             target: "volume@pre".into(),
         };
         let g = |target: &str, db: &str| Cmd {
+            label: LABEL,
             command: "g",
             argument: db.into(),
             target: target.into(),
         };
-        let c = made_up(vec![pk(100.0, 6.0, 1.0), pk(3000.0, -3.0, 2.0)], 0.0);
+        // Boosts alone: no preamp to move, so on is the list written at flat and the filters sent (the falling one
+        // first; Bass and Treble stay at 0 dB and are not sent), and off is the filters back to 0 dB, a wait of 0,
+        // and the list without the equalizer.
+        let boosts = made_up(vec![pk(100.0, 6.0, 1.0), pk(3000.0, -3.0, 2.0)], 0.0);
+        let loud = plan(&on(Some(boosts), 0.0, 0.0));
+        assert_eq!(loud.gain, 1.0);
+        assert_eq!(
+            check(None, Some(&loud)),
+            [
+                Step::Write(loud.flat().af()),
+                Step::Send(vec![
+                    g("equalizer@c1", "-3.000000000"),
+                    g("equalizer@c0", "6.000000000")
+                ]),
+            ]
+        );
+        assert_eq!(
+            check(Some(&loud), None),
+            [
+                Step::Send(vec![
+                    g("equalizer@c0", "0.000000000"),
+                    g("equalizer@c1", "0.000000000")
+                ]),
+                Step::Wait(0.0),
+                Step::Write(LINGER.to_string()),
+            ]
+        );
+        // A file with its own preamp of −4 dB.
+        let c = made_up(vec![pk(100.0, 6.0, 1.0), pk(3000.0, -3.0, 2.0)], -4.0);
         let b = plan(&on(Some(c.clone()), 0.0, 0.0));
         assert!(b.gain < 1.0);
 
         // On: written at flat, then the preamp falls and is waited for, then the filters move, the falling one
-        // first; Bass and Treble stay at 0 dB and are not sent.
+        // first.
         assert_eq!(
             check(None, Some(&b)),
             [
@@ -2512,7 +2579,7 @@ mod tests {
             ]
         );
         // Off: the filters go to 0 dB, falling first; the preamp rises after a wait; once that glide is heard the
-        // entry goes and the frames stay.
+        // entry goes, and the frames and the limiter stay.
         assert_eq!(
             check(Some(&b), None),
             [
@@ -2523,29 +2590,31 @@ mod tests {
                 Step::Wait(0.0),
                 Step::Send(vec![pre(&b.flat())]),
                 Step::Wait((1.0 - b.gain).abs() / 4.0),
-                Step::Write(FRAMES.to_string()),
+                Step::Write(LINGER.to_string()),
             ]
         );
-        // More bass raises the curve near 100 Hz, so the room goes up: the preamp falls first and is waited for, and
-        // only Bass is sent.
+        // More bass is louder near 100 Hz and nothing else: the preamp stays, and only Bass is sent; and back.
         let more = plan(&on(Some(c.clone()), 4.0, 0.0));
-        assert!(more.gain < b.gain);
+        assert_eq!(more.gain, b.gain);
         assert_eq!(
             check(Some(&b), Some(&more)),
-            [
-                Step::Send(vec![pre(&more)]),
-                Step::Wait((b.gain - more.gain).abs() / 4.0),
-                Step::Send(vec![g("lowshelf@bass", "4.000000000")]),
-            ]
+            [Step::Send(vec![g("lowshelf@bass", "4.000000000")])]
         );
-        // And back: the room goes down, so the preamp rises last, after a wait.
         assert_eq!(
             check(Some(&more), Some(&b)),
-            [
-                Step::Send(vec![g("lowshelf@bass", "0.000000000")]),
-                Step::Wait(0.0),
-                Step::Send(vec![pre(&b)]),
-            ]
+            [Step::Send(vec![g("lowshelf@bass", "0.000000000")])]
+        );
+        // Held to compare (the preamp moves while the filters go flat): a preamp that falls goes first and is waited
+        // for; one that rises goes last, after a wait.
+        let held = Chain::compare(&on(Some(c.clone()), 4.0, 0.0), Some(44_100)).unwrap();
+        assert!(held.gain > more.gain);
+        let steps = check(Some(&more), Some(&held));
+        assert!(
+            matches!(&steps[..], [Step::Send(_), Step::Wait(w), Step::Send(p)] if *w == 0.0 && p[0] == pre(&held))
+        );
+        let steps = check(Some(&held), Some(&more));
+        assert!(
+            matches!(&steps[..], [Step::Send(p), Step::Wait(_), Step::Send(_)] if p[0] == pre(&more))
         );
         // In one send, the gains that fall go before those that rise.
         let up = plan(&on(Some(c.clone()), 4.0, -3.0));
@@ -2764,51 +2833,29 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_that_leaves_a_cut_out_gets_its_own_room() {
-        // At 22.05 kHz the cut at 11.5 kHz is left out (0.49 of the rate is 10,804 Hz) while the boost below it
-        // stays: that file's curve rises higher than the room every song gets, so it gets more.
-        let c = made_up(vec![pk(10_000.0, 10.0, 0.7), pk(11_500.0, -10.0, 0.7)], 0.0);
-        let eq = on(Some(c), 0.0, 0.0);
-        let usual = Chain::plan(&eq, Some(44_100)).unwrap();
-        assert_eq!(usual.gain, 10f64.powf(-eq.room_db() / 20.0));
-        let low = Chain::plan(&eq, Some(22_050)).unwrap();
-        assert_eq!(
-            low.slots.len(),
-            12,
-            "the cut and the 16 kHz band are left out"
-        );
-        let bands: Vec<Band> = low.slots.iter().map(|s| s.band).collect();
-        let peak = peak_at(&bands, 22_050.0);
-        assert!(peak > eq.room_db(), "{peak} against {}", eq.room_db());
-        assert!(peak + 20.0 * low.gain.log10() <= -MARGIN_DB + 1e-9);
-        // An unknown rate, and the usual ones, keep the one room.
-        assert_eq!(Chain::plan(&eq, None).unwrap().gain, usual.gain);
-        assert_eq!(Chain::plan(&eq, Some(96_000)).unwrap().gain, usual.gain);
-    }
-
-    #[test]
-    fn a_steep_shelf_s_bump_is_given_room_while_the_filters_change() {
-        // Two exact opposites: flat together, so no room and a preamp of 1. Sent one at a time, the first alone (the
-        // falling one) has a bump of several dB: the preamp goes down for the filters' change and back up after.
+    fn a_steep_shelf_s_bump_on_the_way_is_left_to_the_limiter() {
+        // Two exact opposites: flat together, so a preamp of 1 at both ends. Sent one after the other, the first alone
+        // (the falling one) has a bump of several dB for a moment: nothing dips the sound for it (the limiter holds
+        // what goes over), so no preamp is sent at all.
         let steep = |db| Band::new(Kind::LowShelf, 1000.0, Width::Q(5.0), db).unwrap();
         let c = made_up(vec![steep(-6.0), steep(6.0)], 0.0);
         let b = Chain::plan(&on(Some(c), 0.0, 0.0), Some(44_100)).unwrap();
-        assert_eq!(fixed(b.gain, 9), fixed(1.0, 9));
+        assert_eq!(b.gain, 1.0);
         for (from, to) in [(None, Some(&b)), (Some(&b), None)] {
             let steps = transition(from, to);
-            play_on_paper(from, to, &steps);
-            let preamps = steps
-                .iter()
-                .filter(|s| matches!(s, Step::Send(cmds) if cmds[0].target == "volume@pre"))
-                .count();
-            assert_eq!(preamps, 2, "{steps:?}");
+            play_on_paper_checked(from, to, &steps, false);
+            assert!(
+                !steps
+                    .iter()
+                    .any(|s| matches!(s, Step::Send(cmds) if cmds[0].target == "volume@pre")),
+                "{steps:?}"
+            );
         }
-        // Bass and Treble (Q 0.71) are taken as gentle: no dip for them.
+        // Bass and Treble (Q 0.71) are gentle: no moment between two of theirs is louder than both ends.
         let plain = Chain::plan(&on(None, 4.0, 3.0), Some(44_100)).unwrap();
         let less = Chain::plan(&on(None, -4.0, 3.0), Some(44_100)).unwrap();
         let steps = transition(Some(&plain), Some(&less));
         play_on_paper(Some(&plain), Some(&less), &steps);
-        assert!(!plain.slots.iter().any(|s| bumpy(&s.band)));
     }
 
     #[test]
@@ -2990,22 +3037,37 @@ mod tests {
         // Flat: nothing to compare.
         assert_eq!(bands([0.0; 10]).compare_db(), 0.0);
         assert_eq!(Chain::compare(&bands([0.0; 10]), Some(44_100)), None);
-        // Every band +6: the curve is +6 over most of the grid (less at its ends), and it rises a little above 6
-        // between bands, so the room is about 7.8 dB: the song with it is about 2.6 dB under the song as it was made.
+        // Every band +6: the curve is +6 over most of the grid (less at its ends): the song with it is about 5 dB
+        // louder than as it was made, so held, the song as it was made plays about 5 dB louder.
         let up = bands([6.0; 10]);
         let level = up.compare_db();
-        assert!((-3.0..=-2.0).contains(&level), "{level}");
-        // Cuts only: no room, and the song with them is about as much quieter as the cuts take away.
+        assert!((4.5..=6.0).contains(&level), "{level}");
+        // Cuts only: the song with them is about as much quieter as the cuts take away.
         let down = bands([-6.0; 10]);
         assert!(
             (-5.5..=-4.5).contains(&down.compare_db()),
             "{}",
             down.compare_db()
         );
-        // Never louder than the song as it was made, whatever the curve.
-        for (_, _, b) in BUILT_IN {
-            assert!(bands(b).compare_db() <= 0.0);
-        }
+        // A look that boosts compares louder, one that cuts as much as it boosts about level.
+        assert!(bands(BUILT_IN[1].2).compare_db() > 0.5);
+        // Held to ±12 dB: every band +12 with Bass and Treble +6 is louder than 12 dB, and a file's preamp of −20
+        // quieter than −12.
+        let most = Eq {
+            bass: 6.0,
+            treble: 6.0,
+            ..bands([12.0; 10])
+        };
+        assert_eq!(most.compare_db(), COMPARE_MOST);
+        let quiet = on(Some(made_up(vec![pk(1000.0, -1.0, 1.41)], -20.0)), 0.0, 0.0);
+        assert_eq!(quiet.compare_db(), -COMPARE_MOST);
+        // The file's own preamp counts: the same filters with a preamp of −4 compare 4 dB lower.
+        let filters = vec![pk(1000.0, 3.0, 1.41)];
+        let (plain, lower) = (
+            on(Some(made_up(filters.clone(), 0.0)), 0.0, 0.0),
+            on(Some(made_up(filters, -4.0)), 0.0, 0.0),
+        );
+        assert!((plain.compare_db() - lower.compare_db() - 4.0).abs() < 1e-9);
         // Held: the plan's filters, all at 0 dB, and the preamp at the level, so the change is a glide.
         let plan = Chain::plan(&up, Some(44_100)).unwrap();
         let held = Chain::compare(&up, Some(44_100)).unwrap();
@@ -3020,7 +3082,7 @@ mod tests {
     }
 
     #[test]
-    fn band_changes_glide_without_outrunning_the_room() {
+    fn band_changes_glide_from_look_to_look_never_louder_than_both_ends() {
         // From Flat's chain (a tone keeps it on) through every look and back, one glide at a time.
         let at = |b: [f64; 10]| {
             Chain::plan(
@@ -3222,6 +3284,14 @@ mod tests {
                 "{a:?} {b:?}"
             );
         }
-        assert!((back.preamp_db + on.room_db()).abs() < 1e-4);
+        // The preamp written is the one Stash plays: none here, so the file read back is not made quieter either.
+        assert!((back.preamp_db - on.preamp_db()).abs() < 1e-4 && back.preamp_db == 0.0);
+        // A file's own preamp goes out as it came in.
+        let quieter = Eq {
+            correction: Some(made_up(vec![pk(1000.0, 3.0, 1.41)], -5.5)),
+            ..on.clone()
+        };
+        let back = read_apo(quieter.apo_text().as_bytes(), "Stash.txt").unwrap();
+        assert!((back.preamp_db + 5.5).abs() < 1e-4, "{}", back.preamp_db);
     }
 }

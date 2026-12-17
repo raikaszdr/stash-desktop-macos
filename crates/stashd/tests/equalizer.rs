@@ -191,9 +191,9 @@ fn bands_bass_and_treble_are_set_kept_and_heard() {
             set["eq"]["on"].as_bool(),
             set["eq"]["bass"].as_f64(),
             set["eq"]["treble"].as_f64(),
-            set["eq"]["softer_db"].as_f64()
+            set["eq"].get("softer_db")
         ),
-        (Some(true), Some(4.0), Some(0.0), Some(5.0)),
+        (Some(true), Some(4.0), Some(0.0), None),
         "Bass away from 0 turns the equalizer on: {}",
         set["eq"]
     );
@@ -271,7 +271,7 @@ fn bands_bass_and_treble_are_set_kept_and_heard() {
             reset["eq"]["treble"].as_f64(),
             reset["eq"]["look"].as_str(),
             reset["eq"]["on"].as_bool(),
-            reset["eq"]["softer_db"].as_f64()
+            reset["eq"]["compare_db"].as_f64()
         ),
         (Some(0.0), Some(0.0), Some("flat"), Some(true), Some(0.0))
     );
@@ -365,8 +365,8 @@ fn looks_are_saved_renamed_deleted_and_held_to_compare() {
     assert_eq!(held["eq"]["comparing"].as_bool(), Some(true));
     let level = held["eq"]["compare_db"].as_f64().unwrap();
     assert!(
-        level < 0.0,
-        "a curve that raises the sound compares softer: {level}"
+        level > 0.0 && level <= 12.0,
+        "a curve that raises the sound is louder, so the song as it was made plays louder to compare: {level}"
     );
     let free = client.post("/api/player/eq/compare", json!({ "held": false }));
     assert_eq!(free["eq"]["comparing"].as_bool(), Some(false));
