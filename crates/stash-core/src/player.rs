@@ -24,7 +24,7 @@ use crate::eq;
 mod eq_run;
 
 use eq_run::EqRun;
-pub use eq_run::{CorrectionShown, EqState};
+pub use eq_run::{CorrectionShown, EqState, FilterShown, LookShown, OutputShown};
 
 /// How many times an add-on that is in trouble (not: does not have the song) is asked for the next track.
 const TRIES: u32 = 3;
@@ -56,7 +56,9 @@ pub fn tuning_available() -> bool {
             if cfg!(debug_assertions) {
                 eprintln!("stash: STASH_TUNING is on: Tuning is available (development build)");
             } else {
-                eprintln!("stash: STASH_TUNING is ignored in a release build: Tuning is not available yet");
+                eprintln!(
+                    "stash: STASH_TUNING is ignored in a release build: Tuning is not available yet"
+                );
             }
         }
         TUNING_AVAILABLE || (asked && cfg!(debug_assertions))
@@ -1308,6 +1310,16 @@ impl Player {
                         ctx.keep_ahead();
                         ctx.listen(&mut last);
                         ctx.settle();
+                        // A hold to compare the window never let go of ends by itself.
+                        if ctx.eq.lock().unwrap().compare_overdue() {
+                            let (chosen, playing) = (ctx.chosen(), ctx.playing());
+                            let _ = ctx.eq.lock().unwrap().compare(
+                                &ctx.engine,
+                                &chosen,
+                                playing,
+                                false,
+                            );
+                        }
                         {
                             let mut run = ctx.eq.lock().unwrap();
                             if run.busy() {
@@ -2173,6 +2185,70 @@ impl Player {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Holds the equalizer of the output in use to compare (`held`), or lets go: held, its filters glide to 0 dB and
+    /// the preamp to the compare level, so the song is heard without it at the same loudness; let go, back to it. A
+    /// change to the equalizer lets go too, and so does a hold of more than a minute. Nothing happens when it is off
+    /// or flat.
+    pub fn compare_eq(&self, held: bool) -> Result<()> {
+        let playing = self.ctx.playing();
+        let chosen = self.ctx.chosen();
+        let mut run = self.ctx.eq.lock().unwrap();
+        self.ctx.output_in_use(&mut run, playing);
+        run.compare(&self.ctx.engine, &chosen, playing, held)
+    }
+
+    /// Saves the bands of the output in use as a look named `name`, which that output's equalizer is now set to.
+    /// Answers its id.
+    pub fn save_look(&self, name: &str) -> Result<String> {
+        let playing = self.ctx.playing();
+        let mut run = self.ctx.eq.lock().unwrap();
+        let output = self.ctx.output_in_use(&mut run, playing);
+        let mut eq = run.book.get(&output.name);
+        let id = run.book.save_look(name, eq.bands)?;
+        eq.look = Some(id.clone());
+        run.book.put(&output.name, &output.description, eq);
+        Ok(id)
+    }
+
+    /// Gives a saved look another name.
+    pub fn rename_look(&self, id: &str, name: &str) -> Result<()> {
+        self.ctx.eq.lock().unwrap().book.rename_look(id, name)
+    }
+
+    /// Deletes a saved look; an output it set keeps its bands, as a curve of its own.
+    pub fn delete_look(&self, id: &str) -> Result<()> {
+        self.ctx.eq.lock().unwrap().book.delete_look(id)
+    }
+
+    /// Turns the equalizer kept for `output` (the engine's name for it) on or off. The output in use is changed as
+    /// `set_eq` changes it; another is only kept so, for when it is in use.
+    pub fn set_eq_on_for(&self, output: &str, on: bool) -> Result<()> {
+        let playing = self.ctx.playing();
+        let in_use = {
+            let mut run = self.ctx.eq.lock().unwrap();
+            self.ctx.output_in_use(&mut run, playing)
+        };
+        if in_use.name == output {
+            let eq = eq::Eq { on, ..self.eq() };
+            return self.set_eq(eq);
+        }
+        let mut run = self.ctx.eq.lock().unwrap();
+        match run.book.outputs.get(output) {
+            Some(kept) => {
+                let description = kept.description.clone();
+                let eq = eq::Eq {
+                    on,
+                    ..kept.eq.clone()
+                };
+                run.book.put(output, &description, eq);
+                Ok(())
+            }
+            None => Err(crate::Error::Refused(
+                "Stash keeps no equalizer for that output".into(),
+            )),
+        }
     }
 
     /// Tests only: `list` becomes the engine's filter list, as it is, for every file until the equalizer is changed or

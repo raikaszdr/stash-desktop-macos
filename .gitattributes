@@ -4,3 +4,6 @@
 # The sync-v1 vector files are byte-identical copies of the web player's, the phone's and the sync service's, pinned by SHA-256
 # in the tests (stash-player docs/sync-v1.md "Test vectors"): their bytes are kept as written.
 crates/stash-core/tests/fixtures/sync-*.json -text
+# The equalizer's vectors, made by crates/stash-core/src/eq/vectors.rs, are pinned by SHA-256 there and in the Android and
+# web copies: their bytes too.
+crates/stash-core/tests/fixtures/eq-vectors.json -text

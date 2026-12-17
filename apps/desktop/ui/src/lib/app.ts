@@ -11,6 +11,7 @@ import { get, writable, type Readable } from 'svelte/store';
 import * as core from './core';
 import { Refused, said } from './core';
 import { sessionActive } from './sessions/active';
+import { mergePatch } from './ui/eq/curve';
 import {
 	INITIAL_PLAYER_STATE,
 	type Album,
@@ -504,6 +505,10 @@ function command(call: () => Promise<core.CorePlayer>, own = false): Promise<voi
 	return own ? run : chain;
 }
 
+/** The equalizer change waiting for the one on its way (joined, `mergePatch`), and whether one is on its way. */
+let eqNext: core.EqPatch | null = null;
+let eqSending = false;
+
 /** The most songs one call to the core takes (`MAX_SONGS`). */
 const PLAY_CHUNK = 100;
 
@@ -612,7 +617,29 @@ const player: PlayerAPI = {
 	setSpeed: (speed) => void ((speed !== 1 && refusedWhileListening('speed')) || command(() => core.setSpeed(speed))),
 	setTuning: (hz) => void command(() => core.setTuning(hz)),
 	refresh: () => void poll(),
-	setEq: (patch) => void command(() => core.setEq(patch)),
+	setEq(patch) {
+		eqNext = mergePatch(eqNext, patch);
+		if (eqSending) return;
+		eqSending = true;
+		void (async () => {
+			while (eqNext) {
+				const next = eqNext;
+				eqNext = null;
+				await command(() => core.setEq(next));
+			}
+			eqSending = false;
+		})();
+	},
+	compareEq: (held) => void command(() => core.compareEq(held)),
+	saveEqLook: (name) => command(() => core.saveEqLook(name), true),
+	renameEqLook: (id, name) => command(() => core.renameEqLook(id, name), true),
+	deleteEqLook: (id) => void command(() => core.deleteEqLook(id)),
+	setOutputEq: (name, on) => void command(() => core.setOutputEq(name, on)),
+	async exportEq() {
+		// The dialog is asked for outside the commands' order, as a file to read is.
+		const { path } = await core.exportEq();
+		return path;
+	},
 	async eqFromFile() {
 		// The dialog is asked for outside the commands' order: while it is open, play and pause still go through.
 		const { path } = await core.pickEqFile();

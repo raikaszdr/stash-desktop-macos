@@ -1,22 +1,25 @@
 //! The equalizer on its way through the engine (what it is: [`crate::eq`]). Each output keeps its own; the one in use
 //! is the output the engine says it opened, else the one chosen. Off or flat, the engine's filter list is empty, so
-//! nothing touches the samples. On, the list is `@frames` (fixed frames, for smooth glides) and `@eq` (a gliding
-//! preamp, the correction's filters, Bass, Treble, float out). While Tuning is available and the pitch is not 1, the
-//! engine puts its tuner in front of all this (`audio::TUNER`), and it goes in or comes out at the seams below only;
-//! what is written and read back here never holds it.
+//! nothing touches the samples. On, the list is `@frames` (fixed frames, for smooth glides), `@eq` (a gliding
+//! preamp, the ten bands, Bass, Treble, the correction's filters, float out) and `@limit` (the look-ahead limiter).
+//! Held to compare, the same filters go to 0 dB and the preamp to the compare level, by the same glides. While Tuning
+//! is available and the pitch is not 1, the engine puts its tuner in front of all this (`audio::TUNER`), and it goes
+//! in or comes out at the seams below only; what is written and read back here never holds it.
 //!
 //! While a song plays, a change is never a rebuild of the list (that clicks: measured): it glides there with commands
-//! to the running filters (`eq::transition`), in an order that never boosts past the room the preamp leaves. The list
-//! itself is written only at seams, where the audio queued is dropped anyway or the graph was built again: when the
-//! engine opens the next file (its `on_preloaded` hook), just before Stash's own seeks and output changes, when the
-//! engine opens another output by itself, and after a seek it made itself (Repeat one's loop).
+//! to the running filters (`eq::transition`). `@eq` comes in written at flat and goes out glided to flat; `@frames`
+//! and `@limit` hold audio, so once in they stay until a seam (the limiter at full scale meanwhile, where it changes
+//! no sample: see `put`). The list itself is written only at seams, where the audio queued is dropped anyway or the
+//! graph was built again: when the engine opens the next file (its `on_preloaded` hook), just before Stash's own
+//! seeks and output changes, when the engine opens another output by itself, and after a seek it made itself (Repeat
+//! one's loop).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::audio::{Engine, Output};
-use crate::eq::{self, Book, Chain, Eq, Step};
+use crate::eq::{self, Book, Chain, Eq, Kind, Step, Width};
 
 use super::Device;
 
@@ -27,6 +30,10 @@ const LEAD: f64 = 0.35;
 /// How long the system's answer to which output it would choose is taken as it is.
 const SYSTEM_FOR: Duration = Duration::from_secs(2);
 
+/// The longest a hold to compare lasts: a window that never says it let go (closed mid-hold) does not leave the
+/// equalizer flat.
+const COMPARE_MOST: Duration = Duration::from_secs(60);
+
 /// What the window is told of the equalizer of the output in use (`eq` in the player's state).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct EqState {
@@ -35,17 +42,68 @@ pub struct EqState {
     /// "The system's choice" is chosen (`output` is what it opened, or what it would open now).
     pub system_choice: bool,
     pub on: bool,
-    pub bass: eq::Tilt,
-    pub treble: eq::Tilt,
+    /// The ten sliders, in dB (31 Hz to 16 kHz): what is heard at each band's frequency.
+    pub bands: [f64; 10],
+    pub bass: f64,
+    pub treble: f64,
+    /// The look the bands are (Stash's own or a saved one); none for a curve of the listener's own.
+    pub look: Option<String>,
+    /// The look chosen last, when its bands were moved since ("Warm, edited").
+    pub edited: Option<String>,
+    /// Every look offered, in order: Stash's own, then the listener's (`own`).
+    pub looks: Vec<LookShown>,
     pub correction: Option<CorrectionShown>,
-    /// How much softer Stash plays it, to leave room for the boosts (0 when off or flat, or when it only cuts).
-    pub softer_db: f64,
-    /// "Sennheiser HD 650, more bass"; none when off or flat.
+    /// Every filter the equalizer runs while on, in order (the ten bands at their solved gains, Bass, Treble, the
+    /// correction's), whether it is on or not.
+    pub filters: Vec<FilterShown>,
+    /// Held to compare: every filter at 0 dB and the preamp at `compare_db`, so the song is heard without the
+    /// equalizer at the same loudness.
+    pub comparing: bool,
+    /// The compare level, in dB (−12 to +12; above 0 when the curve boosts, so the song as it was made plays louder
+    /// while held; 0 when off or flat).
+    pub compare_db: f64,
+    /// "Warm, bass +2, Sennheiser HD 650"; none when off or flat.
     pub describe: Option<String>,
     /// Kept in the state for the window; v1 never reopens the output at a pause.
     pub reopen_at_pause: bool,
     /// Why the equalizer of the output in use was turned off by itself, in the listener's words.
     pub trouble: Option<String>,
+    /// Every output whose equalizer is kept, and the one in use, by name.
+    pub outputs: Vec<OutputShown>,
+}
+
+/// A look as the window offers it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LookShown {
+    pub id: String,
+    pub name: String,
+    pub bands: [f64; 10],
+    /// One the listener saved (it can be renamed and deleted).
+    pub own: bool,
+}
+
+/// One filter the equalizer runs, as Settings › Sound › Advanced lists it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FilterShown {
+    /// "band" (one of the ten), "bass", "treble" or "file" (the correction's).
+    pub from: &'static str,
+    pub kind: Kind,
+    pub hz: f64,
+    /// "q", "octaves" or "slope", and its value.
+    pub width_type: &'static str,
+    pub width: f64,
+    pub db: f64,
+}
+
+/// An output's equalizer, as Settings › Sound lists them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct OutputShown {
+    pub name: String,
+    pub description: String,
+    pub on: bool,
+    /// What it keeps, in a few words, on or off ("Warm, bass +2"); none when nothing is set.
+    pub describe: Option<String>,
+    pub in_use: bool,
 }
 
 /// A correction as the window shows it.
@@ -91,8 +149,12 @@ pub(super) struct EqRun {
     device_output: bool,
     /// The output the system would choose now ("wasapi/{id}"), as last asked, and when.
     system: Option<(Option<String>, Instant)>,
-    /// The room of the equalizer last shown, so it is not worked out again at every look.
-    shown_room: Option<(Eq, f64)>,
+    /// The compare level of the equalizer last shown, so it is not worked out again at every look.
+    shown_level: Option<(Eq, f64)>,
+    /// Held to compare, on this output, since then.
+    comparing: Option<(String, Instant)>,
+    /// The limiter left in the list after the equalizer went mid-song (`eq::LINGER`) has its ceiling at full scale.
+    raised: bool,
 }
 
 impl EqRun {
@@ -117,7 +179,9 @@ impl EqRun {
             },
             device_output: matches!(output, Output::Device { .. }),
             system: None,
-            shown_room: None,
+            shown_level: None,
+            comparing: None,
+            raised: false,
         }
     }
 
@@ -167,9 +231,41 @@ impl EqRun {
         self.book.get(&self.output_key(chosen))
     }
 
-    /// The chain for the output in use and the file playing; none when off or flat.
+    /// The chain for the output in use and the file playing; none when off or flat. Held to compare, the same filters
+    /// at 0 dB and the preamp at the compare level.
     fn plan(&self, chosen: &str) -> Option<Chain> {
-        Chain::plan(&self.eq(chosen), self.rate)
+        let key = self.output_key(chosen);
+        let eq = self.book.get(&key);
+        if self.comparing.as_ref().is_some_and(|(o, _)| *o == key) {
+            Chain::compare(&eq, self.rate)
+        } else {
+            Chain::plan(&eq, self.rate)
+        }
+    }
+
+    /// Held to compare (`held`), or let go: the output in use glides to its equalizer's filters at 0 dB and the
+    /// preamp at the compare level, or back. Nothing to compare when it is off or flat.
+    pub(super) fn compare(
+        &mut self,
+        engine: &Engine,
+        chosen: &str,
+        playing: bool,
+        held: bool,
+    ) -> Result<()> {
+        let key = self.output_key(chosen);
+        let held = held && !self.book.get(&key).is_flat();
+        if !held && self.comparing.is_none() {
+            return Ok(());
+        }
+        self.comparing = held.then(|| (key, Instant::now()));
+        self.go(engine, chosen, playing)
+    }
+
+    /// A hold to compare has lasted longer than `COMPARE_MOST`.
+    pub(super) fn compare_overdue(&self) -> bool {
+        self.comparing
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= COMPARE_MOST)
     }
 
     /// Writes `chain` as the engine's list: what the steps lead to is in place at once. At a `seam` the engine's tuner
@@ -186,7 +282,32 @@ impl EqRun {
         self.target = chain;
         self.steps.clear();
         self.ready_at = None;
+        // A limiter left at full scale (`eq::LINGER`) is kept by the engine when the list written holds it the same
+        // way, ceiling and all: it goes back down here (a limiter built again already has its own).
+        if std::mem::take(&mut self.raised) && list.is_some() {
+            let down = eq::ceiling(eq::CEILING);
+            let _ = engine.filter_command(down.label, down.command, &down.argument, &down.target);
+        }
         Ok(())
+    }
+
+    /// Writes a step's list while the song plays. The limiter is never taken out mid-song (it holds the 5 ms it looks
+    /// ahead: taking it out would drop them, a click), so when the equalizer goes, `eq::LINGER` keeps it, its ceiling
+    /// first raised to full scale, where it changes no sample of a song as it was made. When the equalizer comes back
+    /// to it, the engine keeps that limiter (its entry is written the same way), so what is answered is the step that
+    /// brings its ceiling back down, to go first.
+    fn put(&mut self, engine: &Engine, list: &str) -> Result<Option<Step>> {
+        let lingering = list == eq::LINGER;
+        // At the most a missed raise leaves the ceiling at −0.3 dBFS until the next seam: the list is written anyway.
+        let raised = lingering && {
+            let up = eq::ceiling(eq::FULL_SCALE);
+            engine
+                .filter_command(up.label, up.command, &up.argument, &up.target)
+                .is_ok()
+        };
+        engine.set_filters(Some(list).filter(|l| !l.is_empty()))?;
+        let lower = std::mem::replace(&mut self.raised, raised) && !lingering;
+        Ok(lower.then(|| Step::Send(vec![eq::ceiling(eq::CEILING)])))
     }
 
     /// A seam (the engine opens a file, or Stash seeks or opens the output again: the audio queued is dropped): the
@@ -205,7 +326,7 @@ impl EqRun {
             let _ = engine.set_filters_at_seam(Some(&list));
             return;
         }
-        // An equalizer glided out leaves `@frames` in the list (it holds audio): a seam clears it.
+        // An equalizer glided out leaves `@frames` and the limiter in the list (they hold audio): a seam clears them.
         let lingering = plan.is_none() && !engine.filters().is_empty();
         if plan == self.instance
             && plan == self.live
@@ -233,6 +354,13 @@ impl EqRun {
     /// first step that rebuilds the list runs here, so the engine's refusal answers the change, unless a glide sent
     /// before is still to be heard (it would be cut short): then it waits its turn, as every step does.
     pub(super) fn change(&mut self, engine: &Engine, chosen: &str, playing: bool) -> Result<()> {
+        // A change lets go of a hold to compare: the change is heard.
+        self.comparing = None;
+        self.go(engine, chosen, playing)
+    }
+
+    /// To the plan for the output in use: written when nothing plays, else glided to (see `change`).
+    fn go(&mut self, engine: &Engine, chosen: &str, playing: bool) -> Result<()> {
         self.forced = None;
         if self
             .trouble
@@ -258,8 +386,11 @@ impl EqRun {
             });
         if let Some(Step::Write(list)) = steps.front().filter(|_| heard) {
             let list = list.clone();
-            engine.set_filters(Some(list.as_str()).filter(|l| !l.is_empty()))?;
+            let then = self.put(engine, &list)?;
             steps.pop_front();
+            if let Some(then) = then {
+                steps.push_front(then);
+            }
             self.wrote(&list, plan.as_ref());
         }
         self.target = plan;
@@ -267,10 +398,10 @@ impl EqRun {
         Ok(())
     }
 
-    /// After a step wrote `list`: what the engine holds now. A transition writes only `@frames` alone (to none) or
-    /// `@frames` with the target's chain at flat.
+    /// After a step wrote `list`: what the engine holds now. A transition writes only `eq::LINGER` (to none) or the
+    /// whole list with the target's chain at flat.
     fn wrote(&mut self, list: &str, target: Option<&Chain>) {
-        let chain = if list == eq::FRAMES || list.is_empty() {
+        let chain = if list == eq::LINGER || list.is_empty() {
             None
         } else {
             target.map(Chain::flat)
@@ -294,19 +425,22 @@ impl EqRun {
             }
             match step {
                 Step::Write(list) => {
-                    if engine
-                        .set_filters(Some(list.as_str()).filter(|l| !l.is_empty()))
-                        .is_err()
-                    {
+                    let Ok(then) = self.put(engine, &list) else {
                         return;
-                    }
+                    };
                     let target = self.target.clone();
                     self.wrote(&list, target.as_ref());
+                    // The step after it goes next: this one is done.
+                    self.steps.pop_front();
+                    if let Some(then) = then {
+                        self.steps.push_front(then);
+                    }
+                    continue;
                 }
                 Step::Send(cmds) => {
                     for cmd in &cmds {
                         if engine
-                            .filter_command(eq::LABEL, cmd.command, &cmd.argument, &cmd.target)
+                            .filter_command(cmd.label, cmd.command, &cmd.argument, &cmd.target)
                             .is_err()
                         {
                             return;
@@ -335,6 +469,7 @@ impl EqRun {
         self.ready_at = None;
         self.forced = None;
         self.hold_next = true;
+        self.raised = false;
     }
 
     /// The engine could not use the equalizer (a list it could not build, or a filter that failed while running): the
@@ -342,12 +477,14 @@ impl EqRun {
     pub(super) fn fail(&mut self, engine: &Engine, chosen: &str, description: &str, why: &str) {
         self.failed = true;
         self.forced = None;
+        self.comparing = None;
         let _ = engine.set_filters(None);
         self.instance = None;
         self.live = None;
         self.target = None;
         self.steps.clear();
         self.ready_at = None;
+        self.raised = false;
         let key = self.output_key(chosen);
         let mut off = self.book.get(&key);
         off.on = false;
@@ -408,20 +545,96 @@ impl EqRun {
     /// What the window is told: the output in use is `output`.
     pub(super) fn state(&mut self, output: Device, system_choice: bool) -> EqState {
         let eq = self.book.get(&output.name);
-        let flat = eq.is_flat();
-        let room = match &self.shown_room {
-            Some((shown, room)) if *shown == eq => *room,
+        let compare_db = match &self.shown_level {
+            Some((shown, level)) if *shown == eq => *level,
             _ => {
-                let room = eq.room_db();
-                self.shown_room = Some((eq.clone(), room));
-                room
+                let level = eq.compare_db();
+                self.shown_level = Some((eq.clone(), level));
+                level
             }
         };
+        let saved = &self.book.looks;
+        let look = eq.look_of(saved);
+        let edited = eq
+            .look
+            .clone()
+            .filter(|chosen| look.is_none() && self.book.look(chosen).is_some());
+        let looks = eq::built_in()
+            .into_iter()
+            .map(|l| (l, false))
+            .chain(saved.iter().cloned().map(|l| (l, true)))
+            .map(|(l, own)| LookShown {
+                id: l.id,
+                name: l.name,
+                bands: l.bands,
+                own,
+            })
+            .collect();
+        let filters = eq
+            .slots()
+            .into_iter()
+            .map(|slot| {
+                let (width_type, width) = match slot.band.width {
+                    Width::Q(q) => ("q", q),
+                    Width::Octaves(o) => ("octaves", o),
+                    Width::Slope(s) => ("slope", s),
+                };
+                FilterShown {
+                    from: match slot.id.as_str() {
+                        "bass" => "bass",
+                        "treble" => "treble",
+                        id if id.starts_with('g') => "band",
+                        _ => "file",
+                    },
+                    kind: slot.band.kind,
+                    hz: slot.band.hz,
+                    width_type,
+                    width,
+                    db: slot.band.db,
+                }
+            })
+            .collect();
+        let mut outputs: Vec<OutputShown> = self
+            .book
+            .outputs
+            .iter()
+            .map(|(name, kept)| OutputShown {
+                name: name.clone(),
+                description: kept.description.clone(),
+                on: kept.eq.on,
+                describe: Eq {
+                    on: true,
+                    ..kept.eq.clone()
+                }
+                .describe(saved),
+                in_use: *name == output.name,
+            })
+            .collect();
+        if !outputs.iter().any(|o| o.in_use) {
+            outputs.insert(
+                0,
+                OutputShown {
+                    name: output.name.clone(),
+                    description: output.description.clone(),
+                    on: eq.on,
+                    describe: None,
+                    in_use: true,
+                },
+            );
+        }
+        let comparing = self
+            .comparing
+            .as_ref()
+            .is_some_and(|(o, _)| *o == output.name);
         EqState {
             system_choice,
             on: eq.on,
+            bands: eq.bands,
             bass: eq.bass,
             treble: eq.treble,
+            look,
+            edited,
+            looks,
             correction: eq.correction.as_ref().map(|c| CorrectionShown {
                 name: c.name.clone(),
                 file: c.file.clone(),
@@ -430,14 +643,13 @@ impl EqRun {
                 passed_over: c.passed_over,
                 summary: eq::summary(c),
             }),
-            softer_db: if flat {
-                0.0
-            } else {
-                (room * 10.0).round() / 10.0
-            },
-            describe: eq.describe(),
+            filters,
+            comparing,
+            compare_db: (compare_db * 100.0).round() / 100.0,
+            describe: eq.describe(saved),
             reopen_at_pause: false,
             trouble: self.trouble(&output.name),
+            outputs,
             output,
         }
     }
