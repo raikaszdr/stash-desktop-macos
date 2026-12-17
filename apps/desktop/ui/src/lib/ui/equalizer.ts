@@ -34,7 +34,7 @@ export function eqStatus(eq: CoreEq): string | null {
 	if (!isSet(eq)) return eq.reopen_at_pause ? again : null;
 	if (!eq.on) return eq.reopen_at_pause ? `Off: songs play as they were made. ${again}` : 'Off: songs play as they were made.';
 	const changed = 'While the equalizer is on, the samples are changed, so nothing is bit-perfect. Songs that run straight into each other may tick where they meet.';
-	return eq.softer_db >= 0.05 ? `Stash plays it ${eq.softer_db.toFixed(1)} dB softer to leave room for the boosts. ${changed}` : changed;
+	return changed;
 }
 
 /** Why the equalizer was turned off by itself: the core's own sentence (`CoreEq.trouble`), ended with a full stop. */

@@ -160,11 +160,11 @@ export function chipsOf(eq: Pick<CoreEq, 'looks' | 'look' | 'edited'>): { id: st
 	return eq.looks.map((l) => ({ id: l.id, name: eq.edited === l.id ? `${l.name}, edited` : l.name, own: l.own, on: eq.look === l.id, edited: eq.edited === l.id }));
 }
 
-/** The line under the curve (spec §4): comparing, off, or how much quieter it plays (none when it needs no room). */
-export function truthOf(eq: Pick<CoreEq, 'on' | 'softer_db'>, comparing: boolean): string | null {
+/** The line under the curve (spec §4): comparing, or off; none while it plays (nothing is made quieter for the boosts). */
+export function truthOf(eq: Pick<CoreEq, 'on'>, comparing: boolean): string | null {
 	if (comparing) return 'Without the equalizer, at the same loudness';
 	if (!eq.on) return 'Equalizer off. You hear the song as it was made.';
-	return eq.softer_db >= 0.05 ? `Plays ${eq.softer_db.toFixed(1)} dB quieter so boosts never distort` : null;
+	return null;
 }
 
 /** Two changes as one, for a change asked for while another is on its way (the core takes them as one, in its order:

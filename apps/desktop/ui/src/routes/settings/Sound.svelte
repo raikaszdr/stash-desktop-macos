@@ -55,7 +55,7 @@
 	let naming = $state(false);
 
 	const eqFor = $derived(eq.output.name === 'auto' ? 'For the system’s choice, the output in use' : `For ${outName(eq.output)}, the output in use`);
-	const truth = $derived(truthOf({ on: live.on, softer_db: eq.softer_db }, live.comparing));
+	const truth = $derived(truthOf({ on: live.on }, live.comparing));
 	const eqAlert = $derived(eqTrouble(eq.trouble));
 	const fileFilters = $derived(eq.filters.filter((f) => f.from === 'file'));
 	const rows = $derived(eq.filters.map((f) => filterRow(f, eq.correction?.name ?? 'File')));

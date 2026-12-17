@@ -31,7 +31,7 @@
 	$effect(() => () => live.destroy());
 
 	const eq = $derived(S.v.eq);
-	const truth = $derived(truthOf({ on: live.on, softer_db: eq.softer_db }, live.comparing));
+	const truth = $derived(truthOf({ on: live.on }, live.comparing));
 	const fileFilters = $derived(eq.filters.filter((f) => f.from === 'file'));
 	const forWhom = $derived(eq.output.name === 'auto' ? 'For the system’s choice. Each output keeps its own.' : `For ${outName(eq.output)}. Each output keeps its own.`);
 

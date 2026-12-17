@@ -34,9 +34,9 @@ const close = (a: number[], b: number[], within: number) => {
 	a.forEach((x, i) => expect(Math.abs(x - b[i]), `at ${i}: ${x} and ${b[i]}`).toBeLessThanOrEqual(within * Math.max(1, Math.abs(b[i]))));
 };
 
-describe('the curve is the core’s (eq-vectors.json v2)', () => {
+describe('the curve is the core’s (eq-vectors.json v3)', () => {
 	it('is the version the core exports', () => {
-		expect(V.version).toBe(2);
+		expect(V.version).toBe(3);
 		expect(V.graphic_solve.hz).toEqual([...HZ]);
 	});
 	it('the solve gives each slider set the core’s gains, and what is heard at the bands', () => {
@@ -132,12 +132,11 @@ describe('the handles', () => {
 	});
 });
 
-const eq = (over: Partial<CoreEq> = {}): Pick<CoreEq, 'looks' | 'look' | 'edited' | 'on' | 'softer_db'> => ({
+const eq = (over: Partial<CoreEq> = {}): Pick<CoreEq, 'looks' | 'look' | 'edited' | 'on'> => ({
 	looks: [...BUILT_IN_LOOKS, { id: 'my-1', name: 'Mine', bands: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1], own: true }],
 	look: 'flat',
 	edited: null,
 	on: true,
-	softer_db: 0,
 	...over
 });
 
@@ -156,11 +155,10 @@ describe('the looks’ chips', () => {
 });
 
 describe('the line under the curve', () => {
-	it('says the room, off, or comparing, in the spec’s words', () => {
-		expect(truthOf(eq({ softer_db: 5.531 }), false)).toBe('Plays 5.5 dB quieter so boosts never distort');
-		expect(truthOf(eq({ softer_db: 0 }), false)).toBeNull();
-		expect(truthOf(eq({ on: false, softer_db: 3 }), false)).toBe('Equalizer off. You hear the song as it was made.');
-		expect(truthOf(eq({ softer_db: 3 }), true)).toBe('Without the equalizer, at the same loudness');
+	it('says off or comparing, in the spec’s words, and nothing while it plays (nothing is made quieter)', () => {
+		expect(truthOf(eq(), false)).toBeNull();
+		expect(truthOf(eq({ on: false }), false)).toBe('Equalizer off. You hear the song as it was made.');
+		expect(truthOf(eq(), true)).toBe('Without the equalizer, at the same loudness');
 	});
 });
 

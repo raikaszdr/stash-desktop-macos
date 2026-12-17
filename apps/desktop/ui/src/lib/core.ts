@@ -824,11 +824,10 @@ export type CoreEq = {
 	correction: { name: string; file: string; filters: number; switched_off: number; passed_over: number; summary: string } | null;
 	/** Every filter it runs while on, in order. */
 	filters: EqFilter[];
-	/** How much softer Stash plays, in dB, to leave room for the boosts (0 for cuts only). */
-	softer_db: number;
 	/** Held to compare: the song is heard without the equalizer, at `compare_db`. */
 	comparing: boolean;
-	/** The compare level in dB (0 or below): the equalizer's own loudness, so a compare is not a louder/softer test. */
+	/** The compare level in dB (−12 to +12; above 0 when the curve boosts): the equalizer's own loudness, so a compare is
+	 * not a louder/softer test. */
 	compare_db: number;
 	/** What the equalizer does, in words ("Warm, bass +2, Sennheiser HD 650"); null when it changes nothing. */
 	describe: string | null;
@@ -877,7 +876,6 @@ export const NO_EQ: CoreEq = {
 	looks: BUILT_IN_LOOKS,
 	correction: null,
 	filters: [],
-	softer_db: 0,
 	comparing: false,
 	compare_db: 0,
 	describe: null,

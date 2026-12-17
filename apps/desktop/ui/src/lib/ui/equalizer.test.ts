@@ -23,7 +23,6 @@ const eq = (over: Partial<CoreEq> = {}): CoreEq => ({
 	looks: BUILT_IN_LOOKS,
 	correction: null,
 	filters: [],
-	softer_db: 0,
 	comparing: false,
 	compare_db: 0,
 	describe: null,
@@ -39,7 +38,7 @@ describe('eqEntry (the command palette’s Equalizer on/off)', () => {
 		expect(eqEntry(eq({ on: true }))).toBeNull();
 	});
 	it('turns the switch over, named for the output in use', () => {
-		expect(eqEntry(eq({ on: true, bass: 4, softer_db: 5 }))).toEqual({ label: 'Equalizer off', sub: 'Headphones (Test Audio)', on: false });
+		expect(eqEntry(eq({ on: true, bass: 4 }))).toEqual({ label: 'Equalizer off', sub: 'Headphones (Test Audio)', on: false });
 		expect(eqEntry(eq({ correction: phones }))).toEqual({ label: 'Equalizer on', sub: 'Headphones (Test Audio)', on: true });
 		expect(eqEntry(eq({ treble: -3, output: { name: 'auto', description: 'Autoselect device' } }))?.sub).toBe('The system’s choice');
 		expect(eqEntry(eq({ on: true, bands: [0, 0, 0, 0, 0, 2.5, 0, 0, 0, 0] }))).toEqual({ label: 'Equalizer off', sub: 'Headphones (Test Audio)', on: false });
@@ -75,11 +74,9 @@ describe('the correction row', () => {
 
 describe('eqStatus (what the equalizer does to the sound)', () => {
 	const changed = 'While the equalizer is on, the samples are changed, so nothing is bit-perfect. Songs that run straight into each other may tick where they meet.';
-	it('on with boosts: how much softer, and what that costs', () => {
-		expect(eqStatus(eq({ on: true, bass: 4, softer_db: 5 }))).toBe(`Stash plays it 5.0 dB softer to leave room for the boosts. ${changed}`);
-		expect(eqStatus(eq({ on: true, correction: phones, softer_db: 7.4 }))).toBe(`Stash plays it 7.4 dB softer to leave room for the boosts. ${changed}`);
-	});
-	it('on with cuts only: nothing is played softer', () => {
+	it('on, boosts or cuts: what that costs, and never that it plays softer (nothing is made quieter for the boosts)', () => {
+		expect(eqStatus(eq({ on: true, bass: 4 }))).toBe(changed);
+		expect(eqStatus(eq({ on: true, correction: phones }))).toBe(changed);
 		expect(eqStatus(eq({ on: true, bass: -4 }))).toBe(changed);
 	});
 	it('off with something kept: songs as they were made, and bit-perfect again from the next pause when that waits', () => {
