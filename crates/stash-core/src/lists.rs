@@ -998,16 +998,22 @@ impl Library {
         Ok(counts)
     }
 
+    /// What is kept under `key`. A login ([`crate::logins::SETTINGS`]) is opened on the way; one that can't be opened here
+    /// reads as none.
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
+        let kept: Option<String> = self
             .conn
             .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
                 r.get(0)
             })
-            .optional()?)
+            .optional()?;
+        Ok(if crate::logins::SETTINGS.contains(&key) { kept.and_then(|v| crate::logins::open(&v)) } else { kept })
     }
 
+    /// Keeps `value` under `key`, sealed when it is a login ([`crate::logins::SETTINGS`]).
     pub fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        let sealed = if crate::logins::SETTINGS.contains(&key) { Some(crate::logins::seal(value)?) } else { None };
+        let value = sealed.as_deref().unwrap_or(value);
         self.conn.execute(
             "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],

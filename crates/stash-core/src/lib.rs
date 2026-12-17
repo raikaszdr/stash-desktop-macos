@@ -30,6 +30,7 @@ pub mod links;
 pub mod listenbrainz;
 pub mod lists;
 pub mod local;
+pub mod logins;
 pub mod lyrics;
 pub mod matching;
 pub mod phone;

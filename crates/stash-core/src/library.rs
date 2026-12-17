@@ -1002,7 +1002,8 @@ impl Library {
             .query_map([], |r| {
                 Ok(StoredAddon {
                     id: r.get(0)?,
-                    link: r.get(1)?,
+                    // One sealed on another computer reads as no link: the listener adds the add-on again.
+                    link: crate::logins::open(&r.get::<_, String>(1)?).unwrap_or_default(),
                     manifest: r.get(2)?,
                     enabled: r.get(3)?,
                 })
@@ -1022,7 +1023,7 @@ impl Library {
             "INSERT INTO addons(id, link, manifest, position, added_at)
              VALUES (?1, ?2, ?3, (SELECT IFNULL(MAX(position), 0) + 1 FROM addons), ?4)
              ON CONFLICT(id) DO UPDATE SET link = excluded.link, manifest = excluded.manifest",
-            params![id, link, manifest, now],
+            params![id, crate::logins::seal(link)?, manifest, now],
         )?;
         Ok(())
     }
@@ -1038,10 +1039,17 @@ impl Library {
         link: &str,
         manifest: &str,
     ) -> Result<bool> {
-        let changed = self.conn.execute(
-            "UPDATE addons SET link = ?4, manifest = ?5 WHERE id = ?1 AND link = ?2 AND manifest = ?3",
-            params![id, was_link, was_manifest, link, manifest],
-        )?;
+        let sealed = crate::logins::seal(link)?;
+        let tx = self.conn.transaction()?;
+        let kept: Option<String> = tx
+            .query_row("SELECT link FROM addons WHERE id = ?1 AND manifest = ?2", params![id, was_manifest], |r| r.get(0))
+            .optional()?;
+        // Compared as what it is: the same link is sealed differently each time.
+        if kept.and_then(|k| crate::logins::open(&k)).as_deref() != Some(was_link) {
+            return Ok(false);
+        }
+        let changed = tx.execute("UPDATE addons SET link = ?2, manifest = ?3 WHERE id = ?1", params![id, sealed, manifest])?;
+        tx.commit()?;
         Ok(changed == 1)
     }
 
