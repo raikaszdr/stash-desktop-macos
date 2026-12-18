@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use crate::identity::{isrcs_agree, words_key};
 use crate::library::{Library, NewTrack, Origin, Writer};
+use crate::liked_on::{Origins, counts_as};
 
 /// A song as an import describes it. Already cleaned by the reader that made it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -60,7 +61,8 @@ pub struct Incoming {
     pub source: &'static str,
     /// Who wrote it, in the file's own words.
     pub generator: Option<String>,
-    pub likes: Vec<(Song, i64)>,
+    /// Each like: the song, when it was liked, and where it was made (sync-v1 §7.1; `None` when the file does not say).
+    pub likes: Vec<(Song, i64, Option<Origins>)>,
     pub playlists: Vec<Playlist>,
     /// Plays that counted, with when each started.
     pub plays: Vec<(Song, i64)>,
@@ -287,17 +289,33 @@ impl Merger<'_> {
         Ok(id)
     }
 
-    fn like(&mut self, song: &Song, liked_at_ms: i64) -> crate::Result<()> {
+    /// A like: a song not liked here is liked at the file's time with the file's origins (unknown when it does not say);
+    /// one liked here already keeps its time and gains the origins the file names, its own unknown ones counting as
+    /// made in Stash then (sync-v1 §7.1 rule 8: no heart is lost).
+    fn like(&mut self, song: &Song, liked_at_ms: i64, liked_on: Option<Origins>) -> crate::Result<()> {
         let id = self.track(song)?;
         let changed = self
             .tx
             .prepare_cached(
-                "UPDATE tracks SET liked_at_ms = ?2 WHERE id = ?1 AND liked_at_ms IS NULL",
+                "UPDATE tracks SET liked_at_ms = ?2, liked_on = ?3 WHERE id = ?1 AND liked_at_ms IS NULL",
             )?
-            .execute(params![id, liked_at_ms])?;
+            .execute(params![id, liked_at_ms, liked_on.map(Origins::bits)])?;
         if changed > 0 {
             self.summary.likes_added += 1;
         } else {
+            if let Some(o) = liked_on {
+                let held: Option<i64> = self
+                    .tx
+                    .prepare_cached("SELECT liked_on FROM tracks WHERE id = ?1")?
+                    .query_row([id], |r| r.get(0))?;
+                let held = held.map(Origins::from_bits);
+                let now = counts_as(held).with(o);
+                if Some(now) != held {
+                    self.tx
+                        .prepare_cached("UPDATE tracks SET liked_on = ?2 WHERE id = ?1 AND liked_at_ms IS NOT NULL")?
+                        .execute(params![id, now.bits()])?;
+                }
+            }
             self.summary.likes_already += 1;
         }
         Ok(())
@@ -501,8 +519,8 @@ impl Library {
                 now_s,
                 summary: Summary::default(),
             };
-            for (song, liked_at_ms) in &incoming.likes {
-                merger.like(song, *liked_at_ms)?;
+            for (song, liked_at_ms, liked_on) in &incoming.likes {
+                merger.like(song, *liked_at_ms, *liked_on)?;
             }
             for playlist in &incoming.playlists {
                 merger.playlist(playlist, mirrored.contains(&playlist.external_id))?;

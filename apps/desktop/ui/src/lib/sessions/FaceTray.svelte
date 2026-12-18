@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { FACES, faceFromCommand, faceName, faceText, isBigFace } from './faces';
 	import { PHRASES, phraseText, type PhraseId } from './words';
+	import './sessions.css';
 
 	let { onface, onphrase, onclose }: { onface: (id: string) => void; onphrase: (id: PhraseId) => void; onclose: () => void } = $props();
 

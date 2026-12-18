@@ -18,6 +18,7 @@ use rusqlite::Connection;
 
 use super::{ImportError, Incoming, Playlist, Song};
 use crate::identity::{clean_text, isrc};
+use crate::liked_on::Origins;
 
 const TEXT: usize = 300;
 const NAME: usize = 100;
@@ -301,6 +302,27 @@ fn read_copy(
                  WHERE pt.track_id = t.id AND {live} AND p.type IN ('LIKED_SONGS', 'STASH_LIKED'))"
     );
     let stash_like = track("stash_liked_at");
+    // Where each like was made, as the app's own Send to computer file says it (its `likePlaces`): Stash for a Stash like
+    // (`stash_liked_at`, or in Stash's own Liked Songs), and each service whose Liked Songs list still holds the song. A
+    // database whose lists do not say their service: unknown.
+    let in_list = |which: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
+                     WHERE pt.track_id = t.id AND {live} AND {which})"
+        )
+    };
+    let liked_on = if shape.has("playlists", "source") {
+        format!(
+            "(CASE WHEN {stash_like} IS NOT NULL OR {} THEN 1 ELSE 0 END)
+             | (CASE WHEN {} THEN 2 ELSE 0 END) | (CASE WHEN {} THEN 4 ELSE 0 END) | (CASE WHEN {} THEN 8 ELSE 0 END)",
+            in_list("p.type = 'STASH_LIKED'"),
+            in_list("p.type = 'LIKED_SONGS' AND p.source = 'SPOTIFY'"),
+            in_list("p.type = 'LIKED_SONGS' AND p.source = 'YOUTUBE'"),
+            in_list("p.type = 'LIKED_SONGS' AND p.source = 'SOUNDCLOUD'"),
+        )
+    } else {
+        "NULL".to_string()
+    };
     // A saved album is kept as a list in the app, and is not a playlist.
     let saved_album = "(p.type = 'CUSTOM' AND ((p.source_id LIKE 'album:%' AND p.source_id NOT LIKE 'album:%playlist:%')
                         OR (p.source = 'YOUTUBE' AND p.source_id LIKE 'MPREb%')))";
@@ -324,7 +346,8 @@ fn read_copy(
         let sql = format!(
             "SELECT {song_columns}, COALESCE({stash_like}, (
                  SELECT MIN(pt.added_at) FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
-                 WHERE pt.track_id = t.id AND {live} AND p.type IN ('LIKED_SONGS', 'STASH_LIKED'))) AS liked_at
+                 WHERE pt.track_id = t.id AND {live} AND p.type IN ('LIKED_SONGS', 'STASH_LIKED'))) AS liked_at,
+                 {liked_on}
              FROM tracks t
              WHERE ({stash_like} IS NOT NULL OR {in_liked_list}) AND {not_blocked}
              ORDER BY liked_at DESC, t.id"
@@ -338,7 +361,8 @@ fn read_copy(
                     .map_err(read)?
                     .filter(|ms| *ms > 0);
                 let liked_at = liked_at.or(item.added_at_ms).unwrap_or(now_ms);
-                incoming.likes.push((item, liked_at));
+                let liked_on = row.get::<_, Option<i64>>(12).map_err(read)?.map(Origins::from_bits);
+                incoming.likes.push((item, liked_at, liked_on));
             }
         }
     }

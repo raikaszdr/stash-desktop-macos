@@ -98,7 +98,10 @@ export type TrackRow = {
 	/** "described": a song known by its description (imported); it plays through the add-ons. */
 	origin: 'file' | 'addon' | 'described';
 	sort_key: string;
+	/** The heart: liked in Stash, or liked with its origins unknown (counted as made in Stash). A like made only on a service is not. */
 	liked: boolean;
+	/** A liked song's: where its like was made (of stash, spotify, youtube, soundcloud; `[]` in no place this app knows). Absent when unknown or not liked. */
+	liked_on?: string[];
 	art: string | null;
 	album_id: number | null;
 	artist_id: number;
@@ -233,20 +236,25 @@ export const fillApply = (ids: number[]) => post<EditReport>('/api/fill/apply', 
 
 // ---- The library as a table
 
-export type TableSort = 'title' | 'artist' | 'album' | 'genre' | 'year' | 'length' | 'format' | 'added' | 'plays';
-/** What the table shows and in what order: `q` filters by text, `genre` by a genre ('' = none), `here` to this computer. */
-export type TableAsk = { sort: TableSort; down: boolean; q?: string; genre?: string; here?: boolean; decade?: number; folder?: string };
+/** `played`: when it was last played on this computer; `liked`: when it was liked (the liked songs' table). */
+export type TableSort = 'title' | 'artist' | 'album' | 'genre' | 'year' | 'length' | 'format' | 'added' | 'plays' | 'played' | 'liked';
+/** What the table shows and in what order: `q` filters by text, `genre` by a genre ('' = none), `here` to this computer, `liked` to the liked songs. */
+export type TableAsk = { sort: TableSort; down: boolean; q?: string; genre?: string; here?: boolean; decade?: number; folder?: string; liked?: boolean };
 export type TableRow = {
 	id: number; title: string; artist: string; artist_id: number; album: string | null; album_id: number | null; genre: string | null; year: number | null;
 	track_no: number; duration_ms: number; codec: string | null; sample_rate: number | null; bit_depth: number | null; bitrate: number | null;
-	added_at_ms: number; plays: number; liked: boolean; here: boolean; art: string | null;
+	added_at_ms: number; plays: number; last_played_ms: number | null; liked: boolean; liked_at_ms: number | null; here: boolean; art: string | null;
 };
 export type GenreRow = { genre: string | null; songs: number };
-const tableQuery = (a: TableAsk) =>
-	`sort=${a.sort}&down=${a.down ? 1 : 0}${a.q ? `&q=${encodeURIComponent(a.q)}` : ''}${a.genre !== undefined ? `&genre=${encodeURIComponent(a.genre)}` : ''}${a.here ? '&here=1' : ''}${a.decade !== undefined ? `&decade=${a.decade}` : ''}${a.folder ? `&folder=${encodeURIComponent(a.folder)}` : ''}`;
+/** The table's question as the core's address asks it. */
+export const tableQuery = (a: TableAsk) =>
+	`sort=${a.sort}&down=${a.down ? 1 : 0}${a.q ? `&q=${encodeURIComponent(a.q)}` : ''}${a.genre !== undefined ? `&genre=${encodeURIComponent(a.genre)}` : ''}${a.here ? '&here=1' : ''}${a.decade !== undefined ? `&decade=${a.decade}` : ''}${a.folder ? `&folder=${encodeURIComponent(a.folder)}` : ''}${a.liked ? '&liked=1' : ''}`;
 /** A page of the table, how many songs there are for the question, and how many files still wait to have their tags read. */
 export const table = (a: TableAsk, offset: number, limit: number, signal?: AbortSignal) =>
 	get<{ rows: TableRow[]; count: number; waiting: number }>(`/api/table?${tableQuery(a)}&offset=${offset}&limit=${limit}`, signal);
+/** The ids of the table's songs from `offset` on, in its order (`limit` at most 5,000). */
+export const tableIds = (a: TableAsk, offset: number, limit: number) =>
+	get<{ ids: number[] }>(`/api/table/ids?${tableQuery(a)}&offset=${offset}&limit=${limit}`).then((r) => r.ids);
 export const genres = (here: boolean) => get<{ rows: GenreRow[] }>(`/api/genres${here ? '?here=1' : ''}`).then((r) => r.rows);
 export type DecadeRow = { decade: number | null; songs: number };
 export const decades = (here: boolean) => get<{ rows: DecadeRow[] }>(`/api/decades${here ? '?here=1' : ''}`).then((r) => r.rows);
@@ -308,7 +316,12 @@ export type LibraryStats = {
 };
 export const libraryStats = () => get<LibraryStats>('/api/stats');
 export const album = (id: number) => get<{ album: AlbumRow; rows: TrackRow[] }>(`/api/albums/${id}`);
-export const artistsAt = (offset: number, limit: number, signal?: AbortSignal, here = false) => rows<ArtistRow>(`/api/artists?offset=${offset}&limit=${limit}${here ? '&here=1' : ''}`, signal);
+/** Library › Artists' orders: A to Z (the default), most songs, most played, played last, added last. Plays are this computer's. */
+export type ArtistSort = 'name' | 'songs' | 'plays' | 'played' | 'added';
+/** The core's address for a page of artists in that order (A to Z asks no order: the core's own). */
+export const artistsPath = (offset: number, limit: number, here: boolean, sort: ArtistSort) =>
+	`/api/artists?offset=${offset}&limit=${limit}${here ? '&here=1' : ''}${sort === 'name' ? '' : `&sort=${sort}`}`;
+export const artistsAt = (offset: number, limit: number, signal?: AbortSignal, here = false, sort: ArtistSort = 'name') => rows<ArtistRow>(artistsPath(offset, limit, here, sort), signal);
 /** `with`: the artist's songs with others ("A & B", "B feat. A"), credited apart. */
 export const artist = (id: number) => get<{ artist: ArtistRow; rows: TrackRow[]; albums: AlbumRow[]; with?: TrackRow[] }>(`/api/artists/${id}`);
 /** One artist a credit names: `before`, `name` and `after` give the credit back as written; `id` is their artist here,
@@ -319,7 +332,19 @@ export const credits = (names: string[]) => post<{ credits: Record<string, Credi
 
 /** The core's answer to a change the listener made: the playlists and the counts as they now are. */
 /** `edits`: the core's count of changes to the likes and the playlists, this one included. */
-export type Changed = { playlists: PlaylistRow[]; counts: Counts; folders?: FolderRow[]; id?: number; liked?: boolean; added?: number; done?: boolean; edits?: number };
+export type Changed = {
+	playlists: PlaylistRow[];
+	counts: Counts;
+	folders?: FolderRow[];
+	id?: number;
+	/** After a heart: the heart, whether the song is still liked (made on a service too), and where (null unknown). */
+	liked?: boolean;
+	liked_any?: boolean;
+	liked_on?: string[] | null;
+	added?: number;
+	done?: boolean;
+	edits?: number;
+};
 
 /** Likes a song of the library, or takes the like back. */
 export const likeTrack = (id: number, liked: boolean) => post<Changed>('/api/tracks/like', { id, liked });
@@ -759,8 +784,23 @@ export type Signal = {
 	equalized: boolean;
 };
 
-/** A tone choice of the equalizer: less, as it is, or more. */
-export type Tilt = 'less' | 'as-is' | 'more';
+/** A look of the equalizer: Stash's own ("flat", "bass", "warm", "bright", "vocal", "quiet") or one the listener saved
+ * (`own`, which can be renamed and deleted). `bands` are its ten sliders in dB. */
+export type EqLook = { id: string; name: string; bands: number[]; own: boolean };
+
+/** One filter the equalizer runs, as Settings › Sound › Advanced lists it: one of the ten bands (at its solved gain), Bass,
+ * Treble, or one of the file's. */
+export type EqFilter = {
+	from: 'band' | 'bass' | 'treble' | 'file';
+	kind: 'peak' | 'low-shelf' | 'high-shelf';
+	hz: number;
+	width_type: 'q' | 'octaves' | 'slope';
+	width: number;
+	db: number;
+};
+
+/** An output's equalizer, as Settings › Sound lists them: what it keeps, in a few words, on or off. */
+export type EqOutput = { name: string; description: string; on: boolean; describe: string | null; in_use: boolean };
 
 /** The equalizer of the output in use, as the core says it (`eq` in /api/player). Each output keeps its own. */
 export type CoreEq = {
@@ -769,39 +809,81 @@ export type CoreEq = {
 	/** The output was not chosen by hand: it is the system's choice right now. */
 	system_choice: boolean;
 	on: boolean;
-	bass: Tilt;
-	treble: Tilt;
+	/** The ten sliders, 31 Hz to 16 kHz, in dB (−12 to +12, steps of 0.5): what is heard at each band. */
+	bands: number[];
+	/** Bass and Treble, −6 to +6 dB in steps of 0.5. */
+	bass: number;
+	treble: number;
+	/** The look the bands are, by id; null for a curve of the listener's own. */
+	look: string | null;
+	/** The look chosen last, when its bands were moved since ("Warm, edited"). */
+	edited: string | null;
+	/** Every look offered: Stash's own, then the listener's. */
+	looks: EqLook[];
 	/** The correction read from a file (Equalizer APO's format): its name, the file's own name, how many filters it has, how
 	 * many lines of the file were switched off there or passed over, and what was read, in the core's sentence ("Read 10
 	 * filters and a preamp of −6.4 dB from Sennheiser HD 650 ParametricEQ.txt."). */
 	correction: { name: string; file: string; filters: number; switched_off: number; passed_over: number; summary: string } | null;
-	/** How much softer Stash plays, in dB, to leave room for the boosts (0 for cuts only). */
-	softer_db: number;
-	/** What the equalizer does, in words ("Sennheiser HD 650, more bass"); null when it changes nothing. */
+	/** Every filter it runs while on, in order. */
+	filters: EqFilter[];
+	/** Held to compare: the song is heard without the equalizer, at `compare_db`. */
+	comparing: boolean;
+	/** The compare level in dB (−12 to +12; above 0 when the curve boosts): the equalizer's own loudness, so a compare is
+	 * not a louder/softer test. */
+	compare_db: number;
+	/** What the equalizer does, in words ("Warm, bass +2, Sennheiser HD 650"); null when it changes nothing. */
 	describe: string | null;
 	/** It was turned off while the sound card is open at its format: the card is opened again at the song's own at the next pause. */
 	reopen_at_pause: boolean;
 	/** Why it was turned off by itself, when it was, in the core's whole sentence: "Your correction “{name}” could not be read
 	 * again: {reason}", or "Your equalizer could not be used and was turned off: {the engine's reason}". */
 	trouble: string | null;
+	/** Every output whose equalizer is kept, and the one in use. */
+	outputs: EqOutput[];
 };
 
-/** A change to the equalizer of the output in use: any of the switch, the two tones, and (`correction: null`) taking the
- * correction off. A correction only comes from a file (`eqFromFile`). */
-export type EqPatch = { on?: boolean; bass?: Tilt; treble?: Tilt; correction?: null };
+/** A change to the equalizer of the output in use: the switch, the ten bands, Bass, Treble, a look (its bands), a reset (all
+ * to 0, the look Flat), and (`correction: null`) taking the correction off. A correction only comes from a file
+ * (`eqFromFile`). */
+export type EqPatch = {
+	on?: boolean;
+	bands?: number[];
+	bass?: number;
+	treble?: number;
+	look?: string;
+	reset?: true;
+	correction?: null;
+};
+
+/** Stash's own looks, as the core offers them (for the moment before the core has answered). */
+export const BUILT_IN_LOOKS: EqLook[] = [
+	{ id: 'flat', name: 'Flat', bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], own: false },
+	{ id: 'bass', name: 'Bass', bands: [4.5, 4.5, 3.5, 1.5, 0, 0, 0, 0, 0, 0], own: false },
+	{ id: 'warm', name: 'Warm', bands: [2, 2, 2, 1.5, 0.5, 0, -0.5, -1, -1.5, -2], own: false },
+	{ id: 'bright', name: 'Bright', bands: [-0.5, -0.5, 0, 0, 0, 0, 1, 2, 3, 3.5], own: false },
+	{ id: 'vocal', name: 'Vocal', bands: [-2, -2, -1.5, -0.5, 1, 2.5, 3, 2, 0.5, 0], own: false },
+	{ id: 'quiet', name: 'Quiet listening', bands: [4, 3.5, 2, 0.5, 0, 0, 0, 1, 2, 2.5], own: false }
+];
 
 /** No equalizer: off, with nothing set. */
 export const NO_EQ: CoreEq = {
 	output: { name: 'auto', description: '' },
 	system_choice: false,
 	on: false,
-	bass: 'as-is',
-	treble: 'as-is',
+	bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+	bass: 0,
+	treble: 0,
+	look: 'flat',
+	edited: null,
+	looks: BUILT_IN_LOOKS,
 	correction: null,
-	softer_db: 0,
+	filters: [],
+	comparing: false,
+	compare_db: 0,
 	describe: null,
 	reopen_at_pause: false,
-	trouble: null
+	trouble: null,
+	outputs: []
 };
 
 export type CoreTrack = {
@@ -1067,8 +1149,20 @@ export const setReplaygain = (mode: Replaygain) => told('/api/player/replaygain'
 export const setSpeed = (speed: number) => told('/api/player/speed', { speed });
 /** Tuning, 392 to 494 Hz (440 as recorded); it holds until changed. */
 export const setTuning = (hz: number) => told('/api/player/tuning', { hz });
-/** Changes the equalizer of the output in use. A tone other than "as-is" turns it on, unless `on` says otherwise. */
+/** Changes the equalizer of the output in use. Something set away from flat turns it on, unless `on` says otherwise. */
 export const setEq = (patch: EqPatch) => told('/api/player/eq', patch);
+/** Held: the song is heard without the equalizer, at the same loudness; let go: with it again. The core lets go by itself
+ * after a minute, and at any change. */
+export const compareEq = (held: boolean) => told('/api/player/eq/compare', { held });
+/** Saves the bands of the output in use as a look of the listener's own (up to 12; a name of 1 to 24 characters). */
+export const saveEqLook = (name: string) => told('/api/player/eq/looks', { name });
+export const renameEqLook = (id: string, name: string) => told('/api/player/eq/looks/rename', { id, name });
+/** Deletes a saved look; an output that had it keeps its bands as a curve of its own. */
+export const deleteEqLook = (id: string) => told('/api/player/eq/looks/delete', { id });
+/** Turns the equalizer of one output on or off (the one in use as the switch does; another only for when it is used). */
+export const setOutputEq = (name: string, on: boolean) => told('/api/player/eq/output', { name, on });
+/** The system's own dialog to save everything set as an Equalizer APO file; its path, null when none was chosen. */
+export const exportEq = () => post<{ path: string | null }>('/api/player/eq/export', {});
 /** The system's own dialog, for an equalizer file (Equalizer APO's format); null when none was chosen. */
 export const pickEqFile = () => post<{ path: string | null }>('/api/player/eq/pick', {});
 /** Reads an equalizer file and puts its correction on the output in use, switched on. A file Stash cannot play exactly as it

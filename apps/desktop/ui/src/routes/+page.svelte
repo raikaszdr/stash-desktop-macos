@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { shelf } from '../lib/ui/shelf';
-	import { player } from '../lib/app';
+	import { playable, player } from '../lib/app';
 	import type { LibraryItem, NewRelease } from '../lib/api';
 	import { artUrl } from '../lib/core';
 	import { albumHref, albumLink } from '../lib/identity';
@@ -17,7 +17,7 @@
 	import TubeShelves from '../lib/desktop/TubeShelves.svelte';
 	import LocalHome from '../lib/desktop/LocalHome.svelte';
 	import { songs } from '../lib/ui/format';
-	import { jumpBackIn } from '../lib/home/jump';
+	import { historyShelves } from '../lib/home/recent';
 	import { M } from '../lib/desktop/mixes.svelte';
 	import { tubeItem } from '../lib/app';
 
@@ -27,23 +27,15 @@
 	/** Stash's mixes with songs, Home's first shelf (Android's Discover). */
 	const mixes = $derived(M.list.filter((m) => m.songs.length).map((m) => ({ ...m, items: m.songs.map(tubeItem) })));
 
-	const recent = $derived.by(() => {
-		const seen = new Set<string>();
-		const out: LibraryItem[] = [];
-		for (const h of L.history) {
-			// What this computer played: not another device's plays (the web's rule).
-			if (h.origin || seen.has(h.item.key)) continue;
-			seen.add(h.item.key);
-			out.push(h.item);
-			if (out.length === 8) break;
-		}
-		return out;
-	});
+	/** Home's shelves from the listening history (lib/home/recent.ts). */
+	const shelves = $derived(historyShelves(L.history, playable));
+	/** What was played lately on any of the listener's devices, each song once; a song this computer cannot play is left out. */
+	const recent = $derived(shelves.recent);
 	/** Nothing in the library at all: no songs, likes, plays or playlists. */
 	const empty = $derived((L.counts?.tracks ?? 0) === 0 && L.likes.length === 0 && L.history.length === 0 && L.playlists.every((p) => p.items.length === 0));
 
-	/** Old favourites you haven't played lately, never what "Recently played" already shows (lib/home/jump.ts). */
-	const albums = $derived(jumpBackIn(L.history.filter((h) => !h.origin), new Set(recent.map((i) => i.key))));
+	/** Old favourites you haven't played lately, from this computer's own plays only, as before (lib/home/jump.ts). */
+	const albums = $derived(shelves.albums);
 	/** There are songs, but nothing has been played and no playlist made yet: Home has no shelf to show. */
 	const quiet = $derived(!recent.length && !L.playlists.length && !albums.length && !L.releases.length);
 

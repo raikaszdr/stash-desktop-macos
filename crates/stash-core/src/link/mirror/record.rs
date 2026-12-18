@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use super::clock::Hlc;
 use super::covers::CoverState;
-use super::merge::{Follow, LikeRec, PlVersion};
+use super::merge::{Follow, LikeRec, Origins, PlVersion};
 use super::song::{Art, MSong};
 use super::view::{Playlists, SpaceView, ViewLike, ViewPl, ViewPlay};
 use super::wire::{Kind, MirrorConfig, config_doc, hlc_json, read_config, read_hlc};
@@ -150,6 +150,9 @@ pub struct Record {
     pub held_removals: usize,
     /// Playlist covers (sync-v1 §12). Absent from a record saved before them: a run starts them at log position 0.
     pub covers: CoverState,
+    /// The log position up to which likes were read with their origins (sync-v1 §7.1 rule 10, `likesUpto`): 0 in a record
+    /// saved before origins were kept, so a run reads the log's likes again from the start to fill them in.
+    pub likes_upto: i64,
 }
 
 impl Record {
@@ -264,6 +267,18 @@ fn base_pl_kept(v: &Value) -> Option<BasePl> {
     })
 }
 
+/// A like as kept, with its origins when they are known (`likedOn`, as on the wire; absent unknown).
+fn with_liked_on(mut v: Value, on: bool, liked_on: Option<Origins>) -> Value {
+    if on && let Some(o) = liked_on {
+        v["likedOn"] = o.json();
+    }
+    v
+}
+
+fn liked_on_kept(v: &Value, on: bool) -> Option<Origins> {
+    if on { Origins::read(v.get("likedOn")) } else { None }
+}
+
 // Parts of `mirror_rows`.
 const VIEW_LIKES: &str = "view.likes";
 /// Oldest first (the view's order reversed), so a new play is one more row.
@@ -328,13 +343,18 @@ fn rows_of(r: &Record) -> (BTreeMap<String, String>, HashMap<&'static str, Vec<S
     small.insert("ownSeqs".into(), json!(r.own_seqs));
     small.insert("heldRemovals".into(), json!(r.held_removals));
     small.insert("covers".into(), r.covers.keep());
+    small.insert("likesUpto".into(), json!(r.likes_upto));
     let small = small.into_iter().map(|(k, v)| (k, v.to_string())).collect();
 
     let mut parts: HashMap<&'static str, Vec<String>> = HashMap::new();
     let s = |v: Value| v.to_string();
     parts.insert(
         VIEW_LIKES,
-        r.view.likes.iter().map(|l| s(json!({ "s": song_keep(&l.s), "on": l.on, "at": hlc_json(&l.at), "seq": l.seq }))).collect(),
+        r.view
+            .likes
+            .iter()
+            .map(|l| s(with_liked_on(json!({ "s": song_keep(&l.s), "on": l.on, "at": hlc_json(&l.at), "seq": l.seq }), l.on, l.liked_on)))
+            .collect(),
     );
     parts.insert(
         VIEW_PLAYS,
@@ -357,7 +377,13 @@ fn rows_of(r: &Record) -> (BTreeMap<String, String>, HashMap<&'static str, Vec<S
             .collect(),
     );
     parts.insert(VIEW_JOINED, r.view.joined.iter().map(|m| s(json!(m))).collect());
-    parts.insert(BASE_LIKES, r.base_likes.iter().map(|l| s(json!({ "s": song_keep(&l.s), "on": l.on, "at": hlc_json(&l.at) }))).collect());
+    parts.insert(
+        BASE_LIKES,
+        r.base_likes
+            .iter()
+            .map(|l| s(with_liked_on(json!({ "s": song_keep(&l.s), "on": l.on, "at": hlc_json(&l.at) }), l.on, l.liked_on)))
+            .collect(),
+    );
     parts.insert(BASE_PLAYS, r.base_plays.ids.iter().map(|id| s(json!(id))).collect());
     parts.insert(
         BASE_PLAYLISTS,
@@ -438,7 +464,10 @@ fn record_of(small: &BTreeMap<String, String>, parts: &HashMap<String, Vec<Strin
     let view = SpaceView {
         likes: part(VIEW_LIKES)
             .iter()
-            .map(|l| Some(ViewLike { s: song_kept(&l["s"])?, on: l["on"].as_bool()?, at: hlc_kept(&l["at"])?, seq: l["seq"].as_i64()? }))
+            .map(|l| {
+                let on = l["on"].as_bool()?;
+                Some(ViewLike { s: song_kept(&l["s"])?, on, at: hlc_kept(&l["at"])?, seq: l["seq"].as_i64()?, liked_on: liked_on_kept(l, on) })
+            })
             .collect::<Option<_>>()?,
         plays,
         cleared_before: i("clearedBefore"),
@@ -465,7 +494,10 @@ fn record_of(small: &BTreeMap<String, String>, parts: &HashMap<String, Vec<Strin
             .unwrap_or_default(),
         base_likes: part(BASE_LIKES)
             .iter()
-            .map(|l| Some(LikeRec { s: song_kept(&l["s"])?, on: l["on"].as_bool()?, at: hlc_kept(&l["at"])? }))
+            .map(|l| {
+                let on = l["on"].as_bool()?;
+                Some(LikeRec::new(song_kept(&l["s"])?, on, hlc_kept(&l["at"])?, liked_on_kept(l, on)))
+            })
             .collect::<Option<_>>()?,
         base_plays: BasePlays {
             floor: bp["floor"].as_i64().unwrap_or(0),
@@ -514,6 +546,7 @@ fn record_of(small: &BTreeMap<String, String>, parts: &HashMap<String, Vec<Strin
         own_seqs: get("ownSeqs").as_array().map(|xs| xs.iter().filter_map(Value::as_i64).collect()).unwrap_or_default(),
         held_removals: get("heldRemovals").as_u64().unwrap_or(0) as usize,
         covers: CoverState::kept(&get("covers")),
+        likes_upto: i("likesUpto"),
     })
 }
 

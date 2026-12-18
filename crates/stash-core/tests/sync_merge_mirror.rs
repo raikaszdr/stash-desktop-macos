@@ -8,12 +8,12 @@ use stash_core::identity::SongWords;
 use stash_core::link::mirror::clock::Hlc;
 use stash_core::link::mirror::first::{AdoptHere, AdoptThere, Wait, adopt_playlists, combined_name, first_merge_counts, likes_join_wait};
 use stash_core::link::mirror::merge::{
-    Follow, LikeRec, Liked, PlAction, PlMergeInput, PlRemote, PlVersion, PlayOp, PlayRec, PlaysBase, PlaysState, apply_likes,
-    apply_plays, diff_likes, diff_plays, local_version_at, merge_playlist, play_id, playlist_hash, playlist_hash_input,
-    queue_id, queue_id_input,
+    Follow, LikeRec, Liked, Origins, PlAction, PlMergeInput, PlRemote, PlVersion, PlayOp, PlayRec, PlaysBase, PlaysState,
+    apply_likes, apply_plays, diff_likes, diff_plays, fill_likes, local_version_at, merge_playlist, play_id, playlist_hash,
+    playlist_hash_input, queue_id, queue_id_input,
 };
 use stash_core::link::mirror::song::song_out;
-use stash_core::link::mirror::view::{SpaceView, apply_batch, since_filter};
+use stash_core::link::mirror::view::{SpaceView, ViewLike, apply_batch, since_filter, view_from_state};
 use stash_core::link::mirror::wire::{
     Dir, KindConfig, MirrorConfig, WireError, config_doc, hlc_json, ops_doc, read_config, read_ops, read_state, state_doc,
 };
@@ -72,11 +72,20 @@ impl Songs {
     }
 }
 
+/// A case's `likedOn`, read as the wire reads it (sync-v1 §7.1 rule 2); the cases write it only on a like that is on.
+fn origins_in(v: &Value) -> Option<Origins> {
+    Origins::read((!v.is_null()).then_some(v))
+}
 fn like_in(s: &Songs, r: &Value) -> LikeRec<SongWords> {
-    LikeRec { s: s.get(&r["s"]), on: r["on"].as_bool().unwrap(), at: hlc(&r["at"]) }
+    let on = r["on"].as_bool().unwrap();
+    LikeRec::new(s.get(&r["s"]), on, hlc(&r["at"]), origins_in(&r["likedOn"]))
 }
 fn like_out(s: &Songs, r: &LikeRec<SongWords>) -> Value {
-    json!({ "s": s.name(&r.s), "on": r.on, "at": hlc_json(&r.at) })
+    let mut o = json!({ "s": s.name(&r.s), "on": r.on, "at": hlc_json(&r.at) });
+    if r.on && let Some(liked_on) = r.liked_on {
+        o["likedOn"] = liked_on.json();
+    }
+    o
 }
 
 #[test]
@@ -84,7 +93,7 @@ fn likes_apply_and_diff() {
     let v = merge_vectors();
     let s = Songs::new(&v);
     let cases = arr(&v["likes"]["apply"]);
-    assert_eq!(cases.len(), 13);
+    assert_eq!(cases.len(), 25);
     for c in cases {
         let state: Vec<_> = arr(&c["state"]).iter().map(|r| like_in(&s, r)).collect();
         let ops: Vec<_> = arr(&c["ops"]).iter().map(|r| like_in(&s, r)).collect();
@@ -92,15 +101,46 @@ fn likes_apply_and_diff() {
         assert_eq!(Value::Array(got), c["expect"], "{}", name(c));
     }
     let cases = arr(&v["likes"]["diff"]);
-    assert_eq!(cases.len(), 9);
+    assert_eq!(cases.len(), 30);
+    let mut owned = 0;
     for c in cases {
         let base: Vec<_> = arr(&c["base"]).iter().map(|r| like_in(&s, r)).collect();
         let liked: Vec<_> = arr(&c["liked"])
             .iter()
-            .map(|l| Liked { s: s.get(&l["s"]), external: l["external"].as_bool().unwrap_or(false) })
+            .map(|l| Liked {
+                s: s.get(&l["s"]),
+                external: l["external"].as_bool().unwrap_or(false),
+                liked_on: origins_in(&l["likedOn"]),
+            })
             .collect();
-        let got: Vec<Value> = diff_likes(&base, &liked, &hlc(&c["at"])).iter().map(|r| like_out(&s, r)).collect();
+        // `owns`: the origins the writer decides (the phone's); absent, none (this computer's way).
+        let owns = c.get("owns").map(|o| {
+            owned += 1;
+            Origins::of_names(arr(o).iter().map(|n| n.as_str().unwrap()))
+        });
+        let got: Vec<Value> = diff_likes(&base, &liked, &hlc(&c["at"]), owns).iter().map(|r| like_out(&s, r)).collect();
         assert_eq!(Value::Array(got), c["expect"], "{}", name(c));
+    }
+    assert_eq!(owned, 11, "the cases with owns");
+}
+
+#[test]
+fn likes_fill() {
+    let v = merge_vectors();
+    let s = Songs::new(&v);
+    let cases = arr(&v["likes"]["fill"]);
+    assert_eq!(cases.len(), 7);
+    for c in cases {
+        let state: Vec<_> = arr(&c["state"]).iter().map(|r| like_in(&s, r)).collect();
+        let reads: Vec<_> = arr(&c["reads"]).iter().map(|r| like_in(&s, r)).collect();
+        let (recs, filled) = fill_likes(&state, &reads);
+        let got: Vec<Value> = recs.iter().map(|r| like_out(&s, r)).collect();
+        assert_eq!(Value::Array(got), c["expect"], "{}", name(c));
+        // What was filled is what changed.
+        let changed: Vec<usize> = (0..state.len()).filter(|i| state[*i] != recs[*i]).collect();
+        let mut sorted = filled.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, changed, "{}", name(c));
     }
 }
 
@@ -364,13 +404,13 @@ fn mirror_documents_read_and_written_back() {
         assert_eq!(newer, c["error"] == json!("newer"), "{}", name(c));
     }
     let cases = arr(&v["ops"]["read"]);
-    assert_eq!(cases.len(), 1);
+    assert_eq!(cases.len(), 2);
     for c in cases {
         let (device, ops) = read_ops(&c["doc"], 1).unwrap();
         assert_eq!(ops_doc(&device, &ops), c["expect"], "{}", name(c));
     }
     let cases = arr(&v["state"]["read"]);
-    assert_eq!(cases.len(), 1);
+    assert_eq!(cases.len(), 2);
     for c in cases {
         assert_eq!(state_doc(&read_state(&c["doc"], 1).unwrap()), c["expect"], "{}", name(c));
     }
@@ -400,6 +440,14 @@ fn the_wait_table() {
     }
 }
 
+fn view_like_out(l: &ViewLike) -> Value {
+    let mut o = json!({ "s": song_out(&l.s), "on": l.on, "at": hlc_json(&l.at), "seq": l.seq });
+    if l.on && let Some(liked_on) = l.liked_on {
+        o["likedOn"] = liked_on.json();
+    }
+    o
+}
+
 fn view_out(v: &SpaceView) -> Value {
     let pl: Map<String, Value> = v
         .playlists
@@ -420,7 +468,7 @@ fn view_out(v: &SpaceView) -> Value {
         })
         .collect();
     json!({
-        "likes": v.likes.iter().map(|l| json!({ "s": song_out(&l.s), "on": l.on, "at": hlc_json(&l.at), "seq": l.seq })).collect::<Vec<_>>(),
+        "likes": v.likes.iter().map(view_like_out).collect::<Vec<_>>(),
         "plays": v.plays.iter().map(|p| json!({ "s": song_out(&p.s), "playedAt": p.played_at, "device": p.device, "seq": p.seq })).collect::<Vec<_>>(),
         "clearedBefore": v.cleared_before,
         "clearedSeq": v.cleared_seq,
@@ -455,5 +503,37 @@ fn the_view_batch_by_batch_then_since() {
             new_ones: false,
         };
         assert_eq!(view_out(&since_filter(&view, &config)), c["expect"], "since {}", c["since"]);
+    }
+}
+
+/// The batches of a `likes` case, applied in order to an empty view.
+fn view_of_batches(c: &Value) -> SpaceView {
+    let mut view = SpaceView::default();
+    for b in arr(&c["batches"]) {
+        let doc = json!({ "kind": "stash-mirror-ops", "v": 1, "device": b["device"], "ops": b["ops"] });
+        let (device, ops) = read_ops(&doc, 1).unwrap();
+        view = apply_batch(&view, &device, b["seq"].as_i64().unwrap(), &ops, b["fromPhone"].as_bool().unwrap());
+    }
+    view
+}
+
+#[test]
+fn likes_in_the_view_and_its_rebuild() {
+    let v = mirror_vectors();
+    let cases = arr(&v["likes"]["view"]);
+    assert_eq!(cases.len(), 3);
+    for c in cases {
+        let view = view_of_batches(c);
+        let got: Vec<Value> = view.likes.iter().map(view_like_out).collect();
+        assert_eq!(Value::Array(got), c["expect"], "{}", name(c));
+    }
+    // A snapshot read over the view it replaces keeps the view's origins for the same record (rule 9).
+    let cases = arr(&v["likes"]["rebuild"]);
+    assert_eq!(cases.len(), 2);
+    for c in cases {
+        let view = view_of_batches(c);
+        let st = read_state(&c["snapshot"], 1).unwrap();
+        let got: Vec<Value> = view_from_state(&st, Some(&view)).likes.iter().map(view_like_out).collect();
+        assert_eq!(Value::Array(got), c["expect"], "{}", name(c));
     }
 }

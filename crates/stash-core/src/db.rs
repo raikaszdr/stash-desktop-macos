@@ -6,7 +6,7 @@ use crate::{Error, Result};
 
 /// The schema this build writes. A database with a higher number was written by a newer build and is refused:
 /// a library is never opened by code that does not know its shape.
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 
 /// How many safety copies (`<name>.before-v*.db`) are kept beside a library: the newest ones. Each migration of an existing
 /// library makes one, since a library at a newer version is refused by a build that doesn't know it.
@@ -496,7 +496,7 @@ const V15: &str = "
 ";
 
 /// Version 14: the services the listener's plays go to (ListenBrainz, or a server that speaks its language), and the
-/// plays waiting for each (`scrobble.rs`). A service's token is kept here, as an add-on's link is.
+/// plays waiting for each (`scrobble.rs`). A service's token is kept here, as an add-on's link is (both sealed: `logins.rs`).
 const V14: &str = "
     CREATE TABLE scrobble_targets(
         id            INTEGER PRIMARY KEY,
@@ -579,6 +579,14 @@ const V31: &str = "
     );
 ";
 
+/// Version 32: where each like was made (`tracks.liked_on`, sync-v1 §7.1 `likedOn`), as [`crate::liked_on::Origins::bits`]:
+/// stash 1, spotify 2, youtube 4, soundcloud 8. On a liked track NULL is unknown (a like from before this version, or from a
+/// writer that does not say: counted as made in Stash) and 0 is liked in no place this build knows (`[]`); a track not
+/// liked keeps NULL. Every like kept before keeps its time and reads as unknown.
+const V32: &str = "
+    ALTER TABLE tracks ADD COLUMN liked_on INTEGER;
+";
+
 /// Every stored identity key worked out again with [`crate::identity::fold`] as it now is (the web player's, step for step):
 /// each song's `words_key`, and each blocked song's and artist's key. A rare title keys differently than with the fold before
 /// (a featuring credit glued to what follows it, a symbol that isn't a letter), and a key a reader can no longer find is a
@@ -643,24 +651,31 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
         }
         prune_copies(path, &copy);
     }
-    prepare(conn)
+    let mut conn = prepare(conn)?;
+    let copies: Vec<_> = copies_of(path).into_iter().map(|(_, p)| p).collect();
+    crate::logins::seal_kept(&mut conn, path, &copies);
+    Ok(conn)
 }
 
-/// Keeps the newest [`COPIES_KEPT`] of the `<name>.before-v*.db` copies beside `path` (`keep`, the one just made, always among
-/// them); older ones go. A copy that can't be removed is left: this never fails an open.
-fn prune_copies(path: &std::path::Path, keep: &std::path::Path) {
-    let Some(dir) = path.parent() else { return };
+/// The `<name>.before-v*.db` copies beside `path`, with the version each was made for.
+fn copies_of(path: &std::path::Path) -> Vec<(i64, std::path::PathBuf)> {
+    let Some(dir) = path.parent() else { return Vec::new() };
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "library".into());
     let prefix = format!("{stem}.before-v");
-    let Ok(read) = std::fs::read_dir(if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir }) else { return };
-    let mut copies: Vec<(i64, std::path::PathBuf)> = read
-        .flatten()
+    let Ok(read) = std::fs::read_dir(if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir }) else { return Vec::new() };
+    read.flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             let v = name.strip_prefix(&prefix)?.strip_suffix(".db")?.parse::<i64>().ok()?;
             Some((v, e.path()))
         })
-        .collect();
+        .collect()
+}
+
+/// Keeps the newest [`COPIES_KEPT`] of the `<name>.before-v*.db` copies beside `path` (`keep`, the one just made, always among
+/// them); older ones go. A copy that can't be removed is left: this never fails an open.
+fn prune_copies(path: &std::path::Path, keep: &std::path::Path) {
+    let mut copies = copies_of(path);
     copies.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, p) in copies.into_iter().skip(COPIES_KEPT) {
         if p != keep {
@@ -916,6 +931,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction()?;
         tx.execute_batch(V31)?;
         tx.pragma_update(None, "user_version", 31)?;
+        tx.commit()?;
+    }
+    if found < 32 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V32)?;
+        tx.pragma_update(None, "user_version", 32)?;
         tx.commit()?;
     }
     Ok(())

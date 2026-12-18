@@ -27,6 +27,7 @@ pub struct Song {
     pub size: Option<u64>,
     pub play_count: u64,
     pub added_at_s: i64,
+    /// When it was hearted (liked in Stash, or liked with its origins unknown): a Subsonic player's star.
     pub liked_at_ms: Option<i64>,
     /// Its picture's address, as the window has it.
     pub art: Option<String>,
@@ -76,7 +77,9 @@ pub enum AlbumOrder {
 const SONG: &str = concat!(
     "SELECT t.id, t.title, a.name, t.artist_id, al.title, t.album_id, t.track_no, t.disc_no, al.year, t.duration_ms,
             t.codec, t.sample_rate, t.bit_depth, CASE WHEN t.origin = 'file' THEN t.file_size END, t.play_count,
-            t.added_at, t.liked_at_ms, ",
+            t.added_at, CASE WHEN ",
+    crate::library::hearted!(),
+    " THEN t.liked_at_ms END, ",
     art!(),
     ", CASE WHEN t.origin = 'file' THEN t.locator END
      FROM tracks t JOIN artists a ON a.id = t.artist_id LEFT JOIN albums al ON al.id = t.album_id"
@@ -192,10 +195,11 @@ impl Library {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// The liked songs, the last liked first.
+    /// The hearted songs (a Subsonic player's starred: the Stash like, sync-v1 §7.1 rule 8), the last liked first.
     pub fn served_liked(&self, limit: usize) -> Result<Vec<Song>> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "{SONG} WHERE t.liked_at_ms IS NOT NULL ORDER BY t.liked_at_ms DESC, t.id LIMIT ?1"
+            "{SONG} WHERE {} ORDER BY t.liked_at_ms DESC, t.id LIMIT ?1",
+            crate::library::hearted!()
         ))?;
         Ok(stmt
             .query_map([limit as i64], song)?

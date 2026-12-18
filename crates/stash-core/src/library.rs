@@ -76,6 +76,8 @@ pub struct TrackRow {
     pub origin: String,
     /// The row's place in the title order: hand it back to [`Library::tracks_after`] for the next page.
     pub sort_key: String,
+    /// The heart: liked in Stash (sync-v1 §7.1 rule 8), or liked with its origins unknown (counted as made in Stash). A
+    /// song liked only on a service is liked (`liked_at_ms`, the Liked page) but not hearted.
     pub liked: bool,
     /// A cover on the web, when one is known.
     pub art: Option<String>,
@@ -86,6 +88,10 @@ pub struct TrackRow {
     /// When it was liked: set in the liked list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub liked_at_ms: Option<i64>,
+    /// Where it was liked (of [`crate::liked_on::Origins::NAMES`], in that order; empty when liked in no place this build
+    /// knows): set for a like whose origins are known, left out for one not liked or whose origins are unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub liked_on: Option<Vec<&'static str>>,
     /// It plays with no connection: a file that is here (the listener's own, or a song saved), or a song kept as it
     /// was played.
     pub here: bool,
@@ -248,20 +254,32 @@ macro_rules! here {
 }
 pub(crate) use here;
 
+/// Whether a track is hearted (sync-v1 §7.1 rule 8): liked, and made in Stash or with origins unknown (`tracks.liked_on`
+/// NULL counts as made in Stash). A like made only on a service is not.
+macro_rules! hearted {
+    () => {
+        "(t.liked_at_ms IS NOT NULL AND (t.liked_on IS NULL OR (t.liked_on & 1) = 1))"
+    };
+}
+pub(crate) use hearted;
+
 /// The most songs a search for albums or artists looks through. A query broad enough to pass it ("a") is answered
 /// from the first that many matches, which is still more albums and artists than a row of results shows.
 const FOUND_CAP: usize = 20_000;
 
 pub(crate) const TRACK_COLUMNS: &str = concat!(
-    "t.id, t.title, a.name, al.title, t.duration_ms, t.codec, t.sample_rate, t.bit_depth, t.origin, t.sort_key, t.liked_at_ms IS NOT NULL, ",
+    "t.id, t.title, a.name, al.title, t.duration_ms, t.codec, t.sample_rate, t.bit_depth, t.origin, t.sort_key, ",
+    hearted!(),
+    ", ",
     art!(),
     ", t.album_id, t.artist_id, t.added_at * 1000, t.isrc, t.liked_at_ms, ",
     here!(),
     ", ",
-    crate::blocks::blocked_kind!()
+    crate::blocks::blocked_kind!(),
+    ", CASE WHEN t.liked_at_ms IS NOT NULL THEN t.liked_on END"
 );
 /// How many columns [`TRACK_COLUMNS`] has: a column a query adds after them is read from this place on.
-pub(crate) const TRACK_COLUMN_COUNT: usize = 19;
+pub(crate) const TRACK_COLUMN_COUNT: usize = 20;
 pub(crate) const ALBUM_COLUMNS: &str = concat!(
     "al.id, al.title, a.name, al.artist_id, al.year,
     (SELECT COUNT(*) FROM tracks t WHERE t.album_id = al.id),
@@ -304,6 +322,50 @@ pub(crate) fn artist_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArtistRow> {
         art: r.get(4)?,
     })
 }
+
+/// How Library › Artists puts the artists in order ([`Library::artists_sorted_at`]). Ties go by name, then by id, so
+/// the order is the same on every read and a page never repeats or skips an artist. Plays are this computer's own
+/// (`plays`), as the table's Plays column counts them; another device's are only in History and Statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtistSort {
+    /// By name, A to Z (the name's sort key: any case, a leading "The" left out), as the list always was.
+    #[default]
+    Name,
+    /// The most songs here first.
+    Songs,
+    /// The most plays of their songs first; never played after every one played.
+    Plays,
+    /// The one whose song was played last first; never played after every one played.
+    Played,
+    /// The one whose newest song came into the library last first; one with an album's credit and no song of their own
+    /// after every one with a song.
+    Added,
+}
+
+impl ArtistSort {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "name" => Self::Name,
+            "songs" => Self::Songs,
+            "plays" => Self::Plays,
+            "played" => Self::Played,
+            "added" => Self::Added,
+            _ => return None,
+        })
+    }
+
+    /// The ORDER BY over the artist (`x`), their songs (`s`) and their plays (`pl`).
+    fn order(self) -> &'static str {
+        match self {
+            Self::Name => "x.sort_key, x.id",
+            Self::Songs => "COALESCE(s.songs, 0) DESC, x.sort_key, x.id",
+            Self::Plays => "COALESCE(pl.plays, 0) DESC, x.sort_key, x.id",
+            Self::Played => "pl.last IS NULL, pl.last DESC, x.sort_key, x.id",
+            Self::Added => "s.added IS NULL, s.added DESC, x.sort_key, x.id",
+        }
+    }
+}
+
 pub(crate) const TRACK_JOINS: &str =
     "JOIN artists a ON a.id = t.artist_id LEFT JOIN albums al ON al.id = t.album_id";
 /// The same, for the lists kept in `lists.rs` ([`TRACK_COLUMN_COUNT`] columns, read by [`track_row_for_lists`]).
@@ -334,6 +396,7 @@ pub(crate) fn track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
         liked_at_ms: r.get(16)?,
         here: r.get(17)?,
         blocked: r.get(18)?,
+        liked_on: r.get::<_, Option<i64>>(19)?.map(|bits| crate::liked_on::Origins::from_bits(bits).names()),
         played_at_ms: None,
     })
 }
@@ -939,7 +1002,8 @@ impl Library {
             .query_map([], |r| {
                 Ok(StoredAddon {
                     id: r.get(0)?,
-                    link: r.get(1)?,
+                    // One sealed on another computer reads as no link: the listener adds the add-on again.
+                    link: crate::logins::open(&r.get::<_, String>(1)?).unwrap_or_default(),
                     manifest: r.get(2)?,
                     enabled: r.get(3)?,
                 })
@@ -959,7 +1023,7 @@ impl Library {
             "INSERT INTO addons(id, link, manifest, position, added_at)
              VALUES (?1, ?2, ?3, (SELECT IFNULL(MAX(position), 0) + 1 FROM addons), ?4)
              ON CONFLICT(id) DO UPDATE SET link = excluded.link, manifest = excluded.manifest",
-            params![id, link, manifest, now],
+            params![id, crate::logins::seal(link)?, manifest, now],
         )?;
         Ok(())
     }
@@ -975,10 +1039,17 @@ impl Library {
         link: &str,
         manifest: &str,
     ) -> Result<bool> {
-        let changed = self.conn.execute(
-            "UPDATE addons SET link = ?4, manifest = ?5 WHERE id = ?1 AND link = ?2 AND manifest = ?3",
-            params![id, was_link, was_manifest, link, manifest],
-        )?;
+        let sealed = crate::logins::seal(link)?;
+        let tx = self.conn.transaction()?;
+        let kept: Option<String> = tx
+            .query_row("SELECT link FROM addons WHERE id = ?1 AND manifest = ?2", params![id, was_manifest], |r| r.get(0))
+            .optional()?;
+        // Compared as what it is: the same link is sealed differently each time.
+        if kept.and_then(|k| crate::logins::open(&k)).as_deref() != Some(was_link) {
+            return Ok(false);
+        }
+        let changed = tx.execute("UPDATE addons SET link = ?2, manifest = ?3 WHERE id = ?1", params![id, sealed, manifest])?;
+        tx.commit()?;
         Ok(changed == 1)
     }
 
@@ -1092,6 +1163,51 @@ impl Library {
             "SELECT {ARTIST_COLUMNS}
              FROM (SELECT id FROM artists ORDER BY sort_key, id LIMIT ?1 OFFSET ?2) p
              JOIN artists a ON a.id = p.id ORDER BY a.sort_key, a.id"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map(params![limit as i64, offset as i64], artist_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The page of artists at `offset` in the order asked (Library › Artists). `here`: only the artists with a file on
+    /// this computer, as [`Library::artists_here_at`] has them. By name it is [`Library::artists_at`]'s order itself.
+    /// The order is worked out in the database over every artist, and only the page's rows are read: a library of
+    /// 60,000 songs is never read whole for it.
+    pub fn artists_sorted_at(&self, offset: usize, limit: usize, sort: ArtistSort, here: bool) -> Result<Vec<ArtistRow>> {
+        if sort == ArtistSort::Name {
+            return if here { self.artists_here_at(offset, limit) } else { self.artists_at(offset, limit) };
+        }
+        // Each artist with their songs (`s`) and their songs' plays on this computer (`pl`): only what the order reads
+        // is joined. A left join, so an artist with an album's credit and no song of their own stays in the list.
+        let songs = "LEFT JOIN (SELECT artist_id AS aid, COUNT(*) AS songs, MAX(added_at) AS added
+                                FROM tracks GROUP BY artist_id) s ON s.aid = x.id";
+        let plays = "LEFT JOIN (SELECT t.artist_id AS aid, COUNT(*) AS plays, MAX(p.played_at_ms) AS last
+                                FROM plays p JOIN tracks t ON t.id = p.track_id GROUP BY t.artist_id) pl ON pl.aid = x.id";
+        let joins = match sort {
+            ArtistSort::Songs | ArtistSort::Added => songs,
+            ArtistSort::Plays | ArtistSort::Played => plays,
+            ArtistSort::Name => "",
+        };
+        // Only here: as `artists_here_at` has them (a song's artist, or the artist of an album, with a file here).
+        let only = if here {
+            format!(
+                "WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.artist_id = x.id AND {h})
+                    OR EXISTS (SELECT 1 FROM albums al JOIN tracks t ON t.album_id = al.id WHERE al.artist_id = x.id AND {h})",
+                h = crate::local::HERE
+            )
+        } else {
+            String::new()
+        };
+        // The page's place in the order (`n`) carries the order out to the rows read for it.
+        let sql = format!(
+            "SELECT {ARTIST_COLUMNS}
+             FROM (SELECT x.id, ROW_NUMBER() OVER (ORDER BY {order}) AS n
+                   FROM artists x {joins} {only}
+                   ORDER BY n LIMIT ?1 OFFSET ?2) p
+             JOIN artists a ON a.id = p.id ORDER BY p.n",
+            order = sort.order()
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt

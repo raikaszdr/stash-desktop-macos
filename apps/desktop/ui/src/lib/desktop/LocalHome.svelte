@@ -12,6 +12,7 @@
 	import { L } from '../ui/state.svelte';
 	import { statTiles } from './local-home';
 	import HomePins from '../home/HomePins.svelte';
+	import { LOCAL_RECENT_MAX, recentlyPlayed } from '../home/recent';
 	import { H, pinMenu } from '../home/pins.svelte';
 	import type { AlbumMeta, PinRef } from '../home/pins';
 	import { atEvent } from './playlist-folders';
@@ -38,18 +39,8 @@
 		};
 	});
 
-	/** The files played lately, each once, newest first. */
-	const recent = $derived.by(() => {
-		const seen = new Set<string>();
-		const out: LibraryItem[] = [];
-		for (const h of L.history) {
-			if (h.origin || !h.item.saved || seen.has(h.item.key)) continue;
-			seen.add(h.item.key);
-			out.push(h.item);
-			if (out.length === 12) break;
-		}
-		return out;
-	});
+	/** The files played lately, here or on the listener's other devices, each once, newest first (lib/home/recent.ts). */
+	const recent = $derived(recentlyPlayed(L.history, (i) => !!i.saved, LOCAL_RECENT_MAX));
 	const most = $derived((home?.played ?? []).map(itemOfRow));
 	const art = (a: core.AlbumRow) => {
 		const url = core.artUrl(a.art);

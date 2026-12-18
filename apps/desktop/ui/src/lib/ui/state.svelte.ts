@@ -5,6 +5,7 @@
 import { fromStore, get } from 'svelte/store';
 import { blockedNow as blockedNowStore, blockedOf, library, likedKept as likedKeptStore, mode as modeStore, offline as offlineStore, player, sources as sourcesApi } from '../app';
 import { LIB_REF, songIndex } from '../identity';
+import { hearted } from '../desktop/liked-origins';
 import type { Counts, Descriptor, FollowedArtist, HistoryEntry, LibraryItem, NewRelease, Playlist, PlaylistFolder, SourceStatus } from '../api';
 import type { IconName } from './icons';
 import type { PlayerState } from '../api';
@@ -115,10 +116,11 @@ class Lib {
 	get sources() {
 		return sources.current;
 	}
-	/** The liked rows of the library: a song of the library is liked by its row (the same song can be there as two files). */
-	likedRows = $derived(new Set(likes.current.map((i) => i.refs[LIB_REF])));
-	/** The likes by `sameSong`, for a song that is no row of the library (an add-on's track): liked when the same song is. */
-	likedIndex = $derived(songIndex(likes.current.map((i) => [i, true] as const)));
+	/** The hearted rows of the library: a song of the library is hearted by its row (the same song can be there as two files).
+	 * The heart is the Stash like alone: a like made only on a service (Spotify's Liked Songs) is listed in the likes, not hearted. */
+	likedRows = $derived(new Set(likes.current.filter(hearted).map((i) => i.refs[LIB_REF])));
+	/** The hearted likes by `sameSong`, for a song that is no row of the library (an add-on's track): hearted when the same song is. */
+	likedIndex = $derived(songIndex(likes.current.filter(hearted).map((i) => [i, true] as const)));
 	isLiked(d: Descriptor & { key?: string; refs?: Record<string, string> }) {
 		const row = d.refs?.[LIB_REF];
 		return row !== undefined ? this.likedRows.has(row) : this.likedIndex.has(d);
@@ -130,7 +132,7 @@ class Lib {
 export const L = new Lib();
 
 /** `group`: the menu is for a set of songs (a Home album card): queue, playlist and like act on all of them, `item` (the first) names the artist and album. */
-export type MenuState = { x: number; y: number; item: LibraryItem; group?: LibraryItem[]; queueIndex?: number; queueLength?: number; playlistId?: string; playlistIndex?: number; playlistLength?: number; /** On Library › Downloads: the song is saved, or on its way. */ download?: 'saved' | 'waiting'; anchor?: HTMLElement | null; /** The songs are the ones the listener picked in a list (Ctrl or Shift+click): their places in it. */ picks?: number[]; /** Songs picked on Library › Downloads: the ones saved, and the ones still on the way. */ downloads?: { saved: LibraryItem[]; waiting: LibraryItem[] }; /** Opens on "Add to playlist" at once. */ view?: 'playlists'; /** Opens above the point (from the bar along the bottom). */ up?: boolean };
+export type MenuState = { x: number; y: number; item: LibraryItem; group?: LibraryItem[]; queueIndex?: number; queueLength?: number; /** Up next: the place of the song playing (-1: none), for Move up. */ queuePlaying?: number; playlistId?: string; playlistIndex?: number; playlistLength?: number; /** On Library › Downloads: the song is saved, or on its way. */ download?: 'saved' | 'waiting'; anchor?: HTMLElement | null; /** The songs are the ones the listener picked in a list (Ctrl or Shift+click): their places in it. */ picks?: number[]; /** Songs picked on Library › Downloads: the ones saved, and the ones still on the way. */ downloads?: { saved: LibraryItem[]; waiting: LibraryItem[] }; /** Opens on "Add to playlist" at once. */ view?: 'playlists'; /** Opens above the point (from the bar along the bottom). */ up?: boolean };
 
 /** One entry of a menu of choices. `checked`: one of a set (the folder a playlist is in). `ask`: asks for a name in place,
  * and `make`s with it. */

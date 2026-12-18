@@ -536,8 +536,8 @@ fn a_like_from_the_future_is_skipped_and_an_hlc_far_ahead_comes_back_to_now() {
     }
     let song = |t: &str| song_in(&json!({ "title": t, "artist": "The Band" }), 0).unwrap();
     let ops = vec![
-        MirrorOp::Like { s: song("Ahead"), on: true, at: stash_core::link::mirror::clock::Hlc(t + 3_600_000, 0, phone.id.clone()) },
-        MirrorOp::Like { s: song("Now"), on: true, at: stash_core::link::mirror::clock::Hlc(t, 0, phone.id.clone()) },
+        MirrorOp::Like { s: song("Ahead"), on: true, at: stash_core::link::mirror::clock::Hlc(t + 3_600_000, 0, phone.id.clone()), liked_on: None },
+        MirrorOp::Like { s: song("Now"), on: true, at: stash_core::link::mirror::clock::Hlc(t, 0, phone.id.clone()), liked_on: None },
     ];
     let env = seal(&data_key(&k, &sid), &sid, epoch, place::LOG, &ops_doc(&phone.id, &ops)).unwrap();
     let (status, body) = phone.call(&standin, "POST", &format!("/spaces/{sid}/log"), Some(&json!({ "env": env })));
@@ -545,6 +545,122 @@ fn a_like_from_the_future_is_skipped_and_an_hlc_far_ahead_comes_back_to_now() {
     post(&a, "/api/link/refresh", json!({}));
     synced(&a);
     assert_eq!(liked(&a_dir), titles(&["Now"]));
+}
+
+// ------------------------------------------------------------------------------------------------ where a like was made
+
+/// The likes here: title, the heart, and where the like was made (`None` unknown).
+fn origins_here(dir: &Path) -> Vec<(String, bool, Option<Vec<&'static str>>)> {
+    let mut rows: Vec<_> = lib(dir).liked_at(0, 100).unwrap().into_iter().map(|r| (r.title, r.liked, r.liked_on)).collect();
+    rows.sort();
+    rows
+}
+
+/// The library and its record as a build of before origins were kept left them: no origins in the library or in the record's
+/// likes, and no catch-up mark.
+fn as_before_origins(dir: &Path) {
+    let conn = rusqlite::Connection::open(dir.join("library.db")).unwrap();
+    conn.execute_batch(
+        "UPDATE tracks SET liked_on = NULL;
+         UPDATE mirror_rows SET value = json_remove(value, '$.likedOn') WHERE part IN ('view.likes', 'base.likes');
+         DELETE FROM mirror_state WHERE key = 'likesUpto';",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_like_keeps_where_it_was_made_the_heart_is_the_stash_like_and_a_record_from_before_catches_up() {
+    use stash_core::liked_on::Origins;
+    let standin = Standin::new();
+    let (a_dir, a, sid) = made("origins-a", &standin, "mirror_origins", |d| seeded(d, &[], &[], &[]));
+    synced(&a);
+    let (k, epoch) = space_key(&standin, "mirror_origins");
+    // A phone of the account likes three songs: one in its Spotify Liked Songs, one in Stash and on YouTube Music, and one as an
+    // older phone does, saying nowhere.
+    let phone = Peer::new("phone", "Pixel");
+    let t = standin.world().time;
+    {
+        let mut w = standin.world();
+        let sp = w.spaces.get_mut(&sid).unwrap();
+        sp.devices.push(phone.dev(&sid, epoch, &k, t));
+    }
+    let song = |t: &str| song_in(&json!({ "title": t, "artist": "The Band" }), 0).unwrap();
+    let at = |n| stash_core::link::mirror::clock::Hlc(t, n, phone.id.clone());
+    let ops = vec![
+        MirrorOp::Like { s: song("Spotify"), on: true, at: at(0), liked_on: Some(Origins::SPOTIFY) },
+        MirrorOp::Like { s: song("Both"), on: true, at: at(1), liked_on: Some(Origins::STASH.with(Origins::YOUTUBE)) },
+        MirrorOp::Like { s: song("Plain"), on: true, at: at(2), liked_on: None },
+    ];
+    let env = seal(&data_key(&k, &sid), &sid, epoch, place::LOG, &ops_doc(&phone.id, &ops)).unwrap();
+    let (status, body) = phone.call(&standin, "POST", &format!("/spaces/{sid}/log"), Some(&json!({ "env": env })));
+    assert_eq!(status, 201, "{body}");
+    post(&a, "/api/link/refresh", json!({}));
+    synced(&a);
+    let s = |t: &str| t.to_string();
+    // The Spotify like is listed and not hearted; one that says nowhere counts as made in Stash.
+    assert_eq!(
+        origins_here(&a_dir),
+        [(s("Both"), true, Some(vec!["stash", "youtube"])), (s("Plain"), true, None), (s("Spotify"), false, Some(vec!["spotify"]))]
+    );
+
+    // The heart adds the Stash like to the Spotify one; taken off the other, it leaves that song liked on YouTube Music.
+    let id = |title: &str| lib(&a_dir).liked_at(0, 100).unwrap().into_iter().find(|r| r.title == title).unwrap().id;
+    let (_, hearted) = post(&a, "/api/tracks/like", json!({ "id": id("Spotify"), "liked": true }));
+    assert_eq!((&hearted["liked"], &hearted["liked_on"]), (&json!(true), &json!(["stash", "spotify"])));
+    let (_, unhearted) = post(&a, "/api/tracks/like", json!({ "id": id("Both"), "liked": false }));
+    assert_eq!(
+        (&unhearted["liked"], &unhearted["liked_any"], &unhearted["liked_on"]),
+        (&json!(false), &json!(true), &json!(["youtube"]))
+    );
+    synced(&a);
+    let now = [
+        (s("Both"), false, Some(vec!["youtube"])),
+        (s("Plain"), true, None),
+        (s("Spotify"), true, Some(vec!["stash", "spotify"])),
+    ];
+    assert_eq!(origins_here(&a_dir), now);
+    // What went out says the like as it is now, with where it was made: the heart taken off is no unlike.
+    let mut mine: Vec<(String, bool, Option<Vec<&str>>)> = log_ops(&standin, &sid, &k)
+        .into_iter()
+        .filter(|(device, _)| device != &phone.id)
+        .filter_map(|(_, o)| match o {
+            MirrorOp::Like { s, on, liked_on, .. } => Some((s.title, on, liked_on.map(Origins::names))),
+            _ => None,
+        })
+        .collect();
+    mine.sort();
+    assert_eq!(
+        mine,
+        [(s("Both"), true, Some(vec!["youtube"])), (s("Spotify"), true, Some(vec!["stash", "spotify"]))]
+    );
+
+    // A record saved by a build of before origins: the run reads the log's likes again, fills in where each was made, and
+    // says nothing.
+    as_before_origins(&a_dir);
+    assert_eq!(origins_here(&a_dir).iter().filter(|(_, _, o)| o.is_some()).count(), 0);
+    let posts = log_posts(&standin, &sid);
+    synced(&a);
+    assert_eq!(origins_here(&a_dir), now);
+    assert_eq!(log_posts(&standin, &sid), posts, "nothing said");
+
+    // Another computer reads them with their origins, and compacts the log; the first computer, from before origins again,
+    // reads the snapshot's likes for them.
+    let (b_dir, b) = signed_in("origins-b", &standin, "mirror_origins", |_| {});
+    synced(&b);
+    assert_eq!(origins_here(&b_dir), now);
+    let head = standin.space(&sid).head;
+    standin.world().log_limit = head;
+    like_and_sync(&b, &b_dir, "S1");
+    assert!(standin.space(&sid).snapshot.is_some());
+    synced(&a);
+    as_before_origins(&a_dir);
+    let posts = log_posts(&standin, &sid);
+    synced(&a);
+    let mut then = now.to_vec();
+    then.push((s("S1"), true, Some(vec!["stash"])));
+    then.sort();
+    assert_eq!(origins_here(&a_dir), then);
+    assert_eq!(log_posts(&standin, &sid), posts, "nothing said");
 }
 
 // ------------------------------------------------------------------------------------------------ a Subsonic app's delete

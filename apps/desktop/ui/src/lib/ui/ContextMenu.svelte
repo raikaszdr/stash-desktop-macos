@@ -16,6 +16,7 @@
 	import type { IconName } from './icons';
 	import { L, S, ui } from './state.svelte';
 	import { requestSong } from './request';
+	import { canMoveDown, canMoveUp } from './up-next';
 	import { H, S as SidePins } from '../home/pins.svelte';
 	import type { PinRef } from '../home/pins';
 
@@ -325,8 +326,8 @@
 				{@render entry('search', 'Find on your add-ons…', () => run(() => void findIt(m.item.refs[LIB_REF])))}
 			{/if}
 			{#if m.queueIndex !== undefined}
-				{#if m.queueIndex > 0}{@render entry('arrow_upward', 'Move up', () => run(() => player.move(m.queueIndex!, m.queueIndex! - 1)))}{/if}
-				{#if m.queueLength !== undefined && m.queueIndex < m.queueLength - 1}{@render entry('arrow_downward', 'Move down', () => run(() => player.move(m.queueIndex!, m.queueIndex! + 1)))}{/if}
+				{#if canMoveUp(m.queueIndex, m.queuePlaying)}{@render entry('arrow_upward', 'Move up', () => run(() => player.move(m.queueIndex!, m.queueIndex! - 1)))}{/if}
+				{#if canMoveDown(m.queueIndex, m.queueLength)}{@render entry('arrow_downward', 'Move down', () => run(() => player.move(m.queueIndex!, m.queueIndex! + 1)))}{/if}
 				{@render entry('close', 'Remove from Up next', () => run(() => player.removeAt(m.queueIndex!)))}
 			{/if}
 			{#if m.playlistId !== undefined && m.playlistIndex !== undefined}

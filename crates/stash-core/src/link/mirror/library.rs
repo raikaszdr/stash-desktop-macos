@@ -4,7 +4,9 @@
 //!   agree), else added as a described row. Every song is held, repeats too, so nothing is left out of a mirrored playlist.
 //!   Written out as the library file writes a song, then read back through the web's own reader ([`song_in`]), so it is keyed
 //!   exactly as every other device keys it.
-//! - A like is `tracks.liked_at_ms`. An unlike clears every liked row of that song.
+//! - A like is `tracks.liked_at_ms`, where it was made `tracks.liked_on` (NULL unknown: [`crate::liked_on`]). A song's
+//!   origins are those of every liked row read as it, together. A like received gives every liked row of its song the
+//!   record's origins; an unlike clears every liked row of that song.
 //! - This computer's own plays are `plays` and `heard`; another device's go into `mirror_plays` (History shows them "on
 //!   ‹device›", and Statistics counts them; nothing that reads `plays` ever sees them).
 //! - A playlist is a plain playlist or a followed shared mix: never a smart playlist (rules, not songs) nor one that follows a
@@ -18,7 +20,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 use super::first::{MAX_PLAYLIST_NAME, cut_units};
-use super::merge::{Follow, PlayRec, newest_first};
+use super::merge::{Follow, Origins, PlayRec, counts_as, newest_first};
 use super::record::song_keep;
 use super::song::{MSong, song_in};
 use super::wire::MAX_PL_ITEMS;
@@ -232,9 +234,9 @@ struct LikedSongs {
 }
 
 impl LikedSongs {
-    fn of(liked: &[(i64, MSong)]) -> LikedSongs {
+    fn of(liked: &[(i64, MSong, Option<Origins>)]) -> LikedSongs {
         let mut out = LikedSongs::default();
-        for (id, s) in liked {
+        for (id, s, _) in liked {
             match out.index.find(s).copied() {
                 Some(song) => out.rows[song].push(*id),
                 None => {
@@ -250,45 +252,101 @@ impl LikedSongs {
     }
 }
 
+/// Every liked row with its song (repeats of one song too) and its origins, newest like first.
+fn liked_rows(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(i64, MSong, Option<Origins>)>> {
+    let sql = format!("SELECT {SONG}, t.liked_on FROM tracks t {JOINS} WHERE t.liked_at_ms IS NOT NULL ORDER BY t.liked_at_ms DESC, t.id");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut refs = conn.prepare_cached("SELECT source, ref FROM track_refs WHERE track_id = ?1 ORDER BY source")?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let o = row.get::<_, Option<i64>>(9)?.map(Origins::from_bits);
+        if let Some((id, s)) = song_of_row(row, &mut refs)? {
+            out.push((id, s, o));
+        }
+    }
+    Ok(out)
+}
+
+/// Two rows' origins as one song's: unknown when both are, else together, an unknown one counting as made in Stash.
+fn together(a: Option<Origins>, b: Option<Origins>) -> Option<Origins> {
+    match (a, b) {
+        (None, None) => None,
+        _ => Some(counts_as(a).with(counts_as(b))),
+    }
+}
+
 impl Library {
     /// Liked songs, newest like first, one per song, each with its row.
     pub fn mirror_liked(&self) -> Result<Vec<(i64, MSong)>> {
-        let sql = format!(
-            "SELECT {SONG} FROM tracks t {JOINS} WHERE t.liked_at_ms IS NOT NULL ORDER BY t.liked_at_ms DESC, t.id"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut refs = self.conn.prepare_cached("SELECT source, ref FROM track_refs WHERE track_id = ?1 ORDER BY source")?;
-        let mut rows = stmt.query([])?;
-        let mut seen = crate::identity::SongIndex::new();
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            if let Some((id, s)) = song_of_row(row, &mut refs)?
-                && !seen.has(&s)
-            {
-                seen.add(&s, ());
-                out.push((id, s));
+        Ok(self.mirror_liked_on()?.into_iter().map(|(id, s, _)| (id, s)).collect())
+    }
+
+    /// Liked songs as [`Self::mirror_liked`] reads them, each with where it was liked: the origins of every liked row read
+    /// as that song ([`LikedSongs`]) together, a row's unknown ones counting as made in Stash; unknown when every row's are.
+    pub fn mirror_liked_on(&self) -> Result<Vec<(i64, MSong, Option<Origins>)>> {
+        let mut index: crate::identity::SongIndex<usize> = crate::identity::SongIndex::new();
+        let mut out: Vec<(i64, MSong, Option<Origins>)> = Vec::new();
+        for (id, s, o) in self.mirror_liked_rows()? {
+            match index.find(&s).copied() {
+                Some(i) => out[i].2 = together(out[i].2, o),
+                None => {
+                    index.add(&s, out.len());
+                    out.push((id, s, o));
+                }
             }
         }
         Ok(out)
     }
 
-    /// Likes `on` (liked at `at`; a song the library lacks is added as a described row) and unlikes `off` (every liked row
-    /// read as that song: [`LikedSongs`]), in one transaction. Says how many rows changed.
-    pub fn mirror_set_likes(&mut self, on: &[MSong], off: &[MSong], at: i64) -> Result<usize> {
-        let liked = if off.is_empty() { Vec::new() } else { self.mirror_liked_rows()? };
+    /// Likes `on` with their origins (sync-v1 §7.1 rule 8: a song not liked here is liked at `at`, added as a described row
+    /// when the library lacks it; the song's liked rows, every one read as it, take the record's origins in place of their
+    /// own, `None` unknown) and unlikes `off` (every liked row read as that song: [`LikedSongs`]), in one transaction. Says
+    /// how many rows changed.
+    pub fn mirror_set_likes(&mut self, on: &[(MSong, Option<Origins>)], off: &[MSong], at: i64) -> Result<usize> {
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut changed = 0;
+        // The liked rows by song, read once when needed: an unlike, or a like whose song has another liked row.
+        let mut songs: Option<LikedSongs> = None;
         if !on.is_empty() {
-            let songs: Vec<Song> = on.iter().map(import_song).collect();
-            let ids = crate::import::adopt_in(&tx, &songs)?;
-            let mut like = tx.prepare_cached("UPDATE tracks SET liked_at_ms = ?2 WHERE id = ?1 AND liked_at_ms IS NULL")?;
-            for id in ids {
-                changed += like.execute(params![id, at])?;
+            let wanted: Vec<Song> = on.iter().map(|(s, _)| import_song(s)).collect();
+            let ids = crate::import::adopt_in(&tx, &wanted)?;
+            let mut like = tx.prepare_cached(
+                "UPDATE tracks SET liked_at_ms = COALESCE(liked_at_ms, ?2), liked_on = ?3
+                 WHERE id = ?1 AND (liked_at_ms IS NULL OR liked_on IS NOT ?3)",
+            )?;
+            // Another liked row that may be read as the same song (its words or its ISRC): only then are rows read by song.
+            let mut others = tx.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM tracks t JOIN tracks o ON o.id <> t.id AND o.liked_at_ms IS NOT NULL
+                                  AND (o.words_key = t.words_key OR (o.isrc IS NOT NULL AND o.isrc = t.isrc))
+                                WHERE t.id = ?1)",
+            )?;
+            let mut done = HashSet::new();
+            for ((s, o), id) in on.iter().zip(ids) {
+                let bits = o.map(Origins::bits);
+                if done.insert(id) {
+                    changed += like.execute(params![id, at, bits])?;
+                }
+                if !others.query_row([id], |r| r.get::<_, bool>(0))? {
+                    continue;
+                }
+                if songs.is_none() {
+                    songs = Some(LikedSongs::of(&liked_rows(&tx)?));
+                }
+                for row in songs.as_ref().map(|g| g.rows_of(s)).unwrap_or_default() {
+                    if done.insert(*row) {
+                        changed += like.execute(params![row, at, bits])?;
+                    }
+                }
             }
         }
         if !off.is_empty() {
-            let songs = LikedSongs::of(&liked);
-            let mut clear = tx.prepare_cached("UPDATE tracks SET liked_at_ms = NULL WHERE id = ?1 AND liked_at_ms IS NOT NULL")?;
+            let songs = match songs {
+                Some(g) => g,
+                None => LikedSongs::of(&liked_rows(&tx)?),
+            };
+            let mut clear =
+                tx.prepare_cached("UPDATE tracks SET liked_at_ms = NULL, liked_on = NULL WHERE id = ?1 AND liked_at_ms IS NOT NULL")?;
             let mut done = HashSet::new();
             for s in off {
                 for id in songs.rows_of(s) {
@@ -302,19 +360,32 @@ impl Library {
         Ok(changed)
     }
 
-    /// Every liked row with its song (repeats of one song too), in [`Self::mirror_liked`]'s order.
-    fn mirror_liked_rows(&self) -> Result<Vec<(i64, MSong)>> {
-        let sql = format!("SELECT {SONG} FROM tracks t {JOINS} WHERE t.liked_at_ms IS NOT NULL ORDER BY t.liked_at_ms DESC, t.id");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut refs = self.conn.prepare_cached("SELECT source, ref FROM track_refs WHERE track_id = ?1 ORDER BY source")?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            if let Some(x) = song_of_row(row, &mut refs)? {
-                out.push(x);
+    /// Origins read again (sync-v1 §7.1 rules 4 and 10, a fill): each song's liked rows whose origins are unknown take the
+    /// ones given; a row whose origins are known keeps them, and a song not liked here is left as it is. Says how many rows
+    /// changed.
+    pub fn mirror_fill_likes(&mut self, fills: &[(MSong, Origins)]) -> Result<usize> {
+        if fills.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let songs = LikedSongs::of(&liked_rows(&tx)?);
+        let mut changed = 0;
+        {
+            let mut fill =
+                tx.prepare_cached("UPDATE tracks SET liked_on = ?2 WHERE id = ?1 AND liked_at_ms IS NOT NULL AND liked_on IS NULL")?;
+            for (s, o) in fills {
+                for id in songs.rows_of(s) {
+                    changed += fill.execute(params![id, o.bits()])?;
+                }
             }
         }
-        Ok(out)
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Every liked row with its song (repeats of one song too) and its origins, in [`Self::mirror_liked`]'s order.
+    fn mirror_liked_rows(&self) -> Result<Vec<(i64, MSong, Option<Origins>)>> {
+        Ok(liked_rows(&self.conn)?)
     }
 
     /// This computer's own plays (the library's songs' and the ones heard from a source) that started at or after `since`,

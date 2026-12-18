@@ -141,8 +141,20 @@ export interface PlayerAPI {
 	setTuning(hz: number): void;
 	/** Reads the player's state again now (after something changed it outside these commands). */
 	refresh(): void;
-	/** Changes the equalizer of the output in use: one request for each tap. */
+	/** Changes the equalizer of the output in use. A change asked for while one is on its way joins the next request, so a
+	 * drag sends no more than the core takes. */
 	setEq(patch: EqPatch): void;
+	/** Held: the song is heard without the equalizer at the same loudness; let go: with it again. */
+	compareEq(held: boolean): void;
+	/** Saves the bands of the output in use as a look of the listener's own; rejects with the core's words when refused. */
+	saveEqLook(name: string): Promise<void>;
+	/** Renames a saved look; rejects with the core's words when refused. */
+	renameEqLook(id: string, name: string): Promise<void>;
+	deleteEqLook(id: string): void;
+	/** Turns the equalizer of one output on or off (Settings › Sound's list of outputs). */
+	setOutputEq(name: string, on: boolean): void;
+	/** The system's dialog to save everything set as an Equalizer APO file: its path, null when none was chosen. */
+	exportEq(): Promise<string | null>;
 	/** Asks for an equalizer file (the system's own dialog) and puts its correction on the output in use, switched on. False
 	 * when none was chosen; rejects with the core's words when the file is refused. */
 	eqFromFile(): Promise<boolean>;
@@ -222,7 +234,8 @@ export type PlaylistFolder = { id: number; name: string; collapsed: boolean };
 
 /**
  * A play that counted. `playedAt` is when the play STARTED (epoch ms). `origin`: the name of the device of the listener's Stash it
- * was played on, for a play mirrored from another device (it shows in History and nowhere that reads this computer's own plays).
+ * was played on, for a play mirrored from another device (it shows in History and Home's "Recently played", and nowhere that reads
+ * this computer's own plays).
  */
 export type HistoryEntry = { item: LibraryItem; playedAt: number; origin?: string };
 

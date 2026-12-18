@@ -8,20 +8,54 @@ use std::collections::HashSet;
 use super::clock::{Hlc, hlc_tick};
 use crate::identity::{SongIndex, SongLike, key_of, match_occurrences, same_song, text_key};
 use crate::link::crypto::{b64u, sha256};
+pub use crate::liked_on::{Origins, counts_as};
 
 // ------------------------------------------------------------------------------------------------ likes
 
-/// A like's state, and the `like` op's body: `on: false` is a tombstone.
+/// A like's state, and the `like` op's body: `on: false` is a tombstone. `liked_on`: where it was made (sync-v1 §7.1), kept
+/// only on one that is on; `None` is unknown (counted as made in Stash: [`counts_as`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LikeRec<S> {
     pub s: S,
     pub on: bool,
     pub at: Hlc,
+    pub liked_on: Option<Origins>,
+}
+
+impl<S> LikeRec<S> {
+    /// A record as kept: origins only on one that is on (rule 3: never on an unlike).
+    pub fn new(s: S, on: bool, at: Hlc, liked_on: Option<Origins>) -> LikeRec<S> {
+        LikeRec { s, on, at, liked_on: if on { liked_on } else { None } }
+    }
+}
+
+/// What a like read does to the record held for its song (sync-v1 §7.1 rule 4, the web's `likeOver`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LikeOver {
+    /// A newer one: it replaces the record, `on` and origins together (a newer one without origins leaves them unknown).
+    Replace,
+    /// The same stamp, both on, the record's origins unknown and the read's known: the origins fill in; nothing else changes.
+    Fill,
+    /// Older, or the same with nothing to fill: nothing changes (held origins are never cleared or changed).
+    Nothing,
+}
+
+/// [`LikeOver`] for a record held (`at`, `on`, `liked_on`) and one read.
+pub fn like_over(held: (&Hlc, bool, Option<Origins>), read: (&Hlc, bool, Option<Origins>)) -> LikeOver {
+    let ((held_at, held_on, held_liked_on), (read_at, read_on, read_liked_on)) = (held, read);
+    if read_at > held_at {
+        LikeOver::Replace
+    } else if read_at == held_at && held_on && read_on && held_liked_on.is_none() && read_liked_on.is_some() {
+        LikeOver::Fill
+    } else {
+        LikeOver::Nothing
+    }
 }
 
 /// Applies remote like ops in order. An op changes the record it matches (index lookup: own key first, then the words with a
-/// compatible ISRC) only when its `at` is newer; the record keeps its own song. An op that matches nothing is added, tombstones
-/// too. Records keep their order; new ones follow in op order.
+/// compatible ISRC) as [`like_over`] says: a newer one replaces it (on and origins), the same stamp may fill its unknown
+/// origins; the record keeps its own song. An op that matches nothing is added, tombstones too. Records keep their order; new
+/// ones follow in op order.
 pub fn apply_likes<S: SongLike + Clone>(state: &[LikeRec<S>], ops: &[LikeRec<S>]) -> Vec<LikeRec<S>> {
     let mut out = state.to_vec();
     let mut idx = SongIndex::new();
@@ -29,52 +63,111 @@ pub fn apply_likes<S: SongLike + Clone>(state: &[LikeRec<S>], ops: &[LikeRec<S>]
         idx.add(&r.s, i);
     }
     for op in ops {
+        let liked_on = if op.on { op.liked_on } else { None };
         match idx.find(&op.s).copied() {
             None => {
                 idx.add(&op.s, out.len());
-                out.push(op.clone());
+                out.push(LikeRec::new(op.s.clone(), op.on, op.at.clone(), liked_on));
             }
-            Some(i) if op.at > out[i].at => {
-                out[i].on = op.on;
-                out[i].at = op.at.clone();
-            }
-            Some(_) => {}
+            Some(i) => match like_over((&out[i].at, out[i].on, out[i].liked_on), (&op.at, op.on, liked_on)) {
+                LikeOver::Replace => {
+                    out[i].on = op.on;
+                    out[i].at = op.at.clone();
+                    out[i].liked_on = liked_on;
+                }
+                LikeOver::Fill => out[i].liked_on = liked_on,
+                LikeOver::Nothing => {}
+            },
         }
     }
     out
 }
 
+/// Like records read again (sync-v1 §7.1 rule 10, the web's `fillLikes`): only fills, never applies. Each read that is on
+/// with origins fills the record it matches when [`like_over`] says [`LikeOver::Fill`]; a newer or older read, or one for a
+/// song the records lack, changes nothing. The records, and the indexes of those filled (in fill order).
+pub fn fill_likes<S: SongLike + Clone>(state: &[LikeRec<S>], reads: &[LikeRec<S>]) -> (Vec<LikeRec<S>>, Vec<usize>) {
+    let mut out = state.to_vec();
+    let mut idx = SongIndex::new();
+    for (i, r) in out.iter().enumerate() {
+        idx.add(&r.s, i);
+    }
+    let mut filled = Vec::new();
+    for read in reads {
+        if !read.on || read.liked_on.is_none() {
+            continue;
+        }
+        if let Some(i) = idx.find(&read.s).copied()
+            && like_over((&out[i].at, out[i].on, out[i].liked_on), (&read.at, read.on, read.liked_on)) == LikeOver::Fill
+        {
+            out[i].liked_on = read.liked_on;
+            filled.push(i);
+        }
+    }
+    (out, filled)
+}
+
 /// A song this device likes; `external` when only a service's Liked Songs list likes it (never on this computer).
+/// `liked_on`: where it was made here (`None` unknown).
 #[derive(Debug, Clone)]
 pub struct Liked<S> {
     pub s: S,
     pub external: bool,
+    pub liked_on: Option<Origins>,
 }
 
-/// This device's like changes since `base`, all stamped `at`: a liked song with no base record, or a base `on: false`, becomes
-/// `on: true` (an external one only when it has no base record); a base `on: true` song no longer liked becomes `on: false`.
-/// Likes in `liked` order, then unlikes in `base` order.
-pub fn diff_likes<S: SongLike + Clone>(base: &[LikeRec<S>], liked: &[Liked<S>], at: &Hlc) -> Vec<LikeRec<S>> {
+/// This device's like changes since `base`, all stamped `at` (sync-v1 §7.1 rule 6): a liked song with no base record, or a
+/// base `on: false`, becomes `on: true` with its origins (an external one only when it has no base record); a base `on:
+/// true` whose origins here are known and differ from the base's (an unknown base counting as Stash) goes again with them;
+/// unknown origins here never send on their own; a base `on: true` song no longer liked becomes `on: false`.
+///
+/// `owns`: the origins this device decides (the phone's; this computer passes `None`, deciding none). With it, the base's
+/// other origins are kept: added to those here, and a base like not here goes on with them instead of an unlike. Likes in
+/// `liked` order, then the base's changes in `base` order.
+pub fn diff_likes<S: SongLike + Clone>(
+    base: &[LikeRec<S>],
+    liked: &[Liked<S>],
+    at: &Hlc,
+    owns: Option<Origins>,
+) -> Vec<LikeRec<S>> {
     let mut idx = SongIndex::new();
     for (i, r) in base.iter().enumerate() {
         idx.add(&r.s, i);
     }
+    let kept = |b: &LikeRec<S>| owns.map_or(Origins::NONE, |decides| counts_as(b.liked_on).without(decides));
     let mut seen = vec![false; base.len()];
     let mut ops = Vec::new();
     for l in liked {
         match idx.find(&l.s).copied() {
-            None => ops.push(LikeRec { s: l.s.clone(), on: true, at: at.clone() }),
+            None => ops.push(LikeRec::new(l.s.clone(), true, at.clone(), l.liked_on)),
             Some(i) => {
                 seen[i] = true;
-                if !base[i].on && !l.external {
-                    ops.push(LikeRec { s: l.s.clone(), on: true, at: at.clone() });
+                let b = &base[i];
+                if !b.on {
+                    if !l.external {
+                        ops.push(LikeRec::new(l.s.clone(), true, at.clone(), l.liked_on));
+                    }
+                    continue;
+                }
+                let Some(here) = l.liked_on else {
+                    continue;
+                };
+                let o = here.with(kept(b));
+                if o != counts_as(b.liked_on) {
+                    ops.push(LikeRec::new(l.s.clone(), true, at.clone(), Some(o)));
                 }
             }
         }
     }
     for (i, r) in base.iter().enumerate() {
-        if r.on && !seen[i] {
-            ops.push(LikeRec { s: r.s.clone(), on: false, at: at.clone() });
+        if !r.on || seen[i] {
+            continue;
+        }
+        let k = kept(r);
+        if k.is_empty() {
+            ops.push(LikeRec::new(r.s.clone(), false, at.clone(), None));
+        } else if k != counts_as(r.liked_on) {
+            ops.push(LikeRec::new(r.s.clone(), true, at.clone(), Some(k)));
         }
     }
     ops

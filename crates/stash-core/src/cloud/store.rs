@@ -87,7 +87,7 @@ fn account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Account>> {
         kind,
         name: r.get(2).unwrap_or_default(),
         email: r.get(3).unwrap_or_default(),
-        signed_in: r.get::<_, Option<String>>(4).unwrap_or_default().is_some(),
+        signed_in: r.get::<_, Option<String>>(4).unwrap_or_default().and_then(|t| crate::logins::open(&t)).is_some(),
         connected_at_ms: r.get(5).unwrap_or_default(),
     }))
 }
@@ -142,9 +142,10 @@ impl Library {
         Ok(self
             .conn
             .prepare_cached("SELECT token FROM cloud_accounts WHERE id = ?1")?
-            .query_row([id], |r| r.get(0))
+            .query_row([id], |r| r.get::<_, Option<String>>(0))
             .optional()?
-            .flatten())
+            .flatten()
+            .and_then(|t| crate::logins::open(&t)))
     }
 
     /// Keeps a signed-in account: one connected before is signed in again (its folders and songs stay).
@@ -162,7 +163,7 @@ impl Library {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(provider, remote_id) DO UPDATE SET name = excluded.name, email = excluded.email,
                                                             token = excluded.token",
-            params![kind.id(), remote_id, name, email, token, now_ms],
+            params![kind.id(), remote_id, name, email, crate::logins::seal(token)?, now_ms],
         )?;
         Ok(self.conn.query_row(
             "SELECT id FROM cloud_accounts WHERE provider = ?1 AND remote_id = ?2",
@@ -173,6 +174,7 @@ impl Library {
 
     /// A new sign-in for the account, or none: the provider no longer takes it (the listener signs in again).
     pub fn set_cloud_token(&mut self, id: i64, token: Option<&str>) -> Result<()> {
+        let token = token.map(crate::logins::seal).transpose()?;
         self.conn.execute(
             "UPDATE cloud_accounts SET token = ?2 WHERE id = ?1",
             params![id, token],

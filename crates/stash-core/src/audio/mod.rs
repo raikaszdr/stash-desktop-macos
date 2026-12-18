@@ -30,6 +30,12 @@ pub enum Output {
 /// The environment variable that names the libmpv file to load.
 pub const LIBRARY_ENV: &str = "STASH_MPV_LIBRARY";
 
+/// The tuner's entry in the filter list (see [`Engine::keep_tuner`]): mpv's scaletempo2 with a 30 ms window, which mpv
+/// then uses for `pitch` in place of the one it adds itself (a 12 ms window: held notes waver and low notes go sharp,
+/// measured). It works in floats, so while it is in the list no song reaches the output in its own format, even at a
+/// `pitch` of 1 (the values are kept then, measured): it is in the list only while the pitch is not 1.
+pub const TUNER: &str = "@tune:scaletempo2=search-interval=40:window-size=30";
+
 /// The output the system would choose now for "the system's choice", by the engine's name for it ("wasapi/{id}"), as
 /// the engine finds it when it opens one: Windows' default output for music. None elsewhere, or when it cannot say.
 pub fn system_output() -> Option<String> {
@@ -141,6 +147,10 @@ pub struct Engine {
     /// The listener asked for the sound card alone (exclusive mode). It is held only while something plays: paused,
     /// the card is given back, so other programs are heard (see [`Engine::set_paused`]).
     exclusive: AtomicBool,
+    /// [`TUNER`] goes in the filter list while the pitch is not 1 (see [`Engine::keep_tuner`]).
+    tuner: bool,
+    /// The filter list starts with [`TUNER`] now.
+    tuned: AtomicBool,
 }
 
 impl Engine {
@@ -186,7 +196,32 @@ impl Engine {
         Ok(Self {
             mpv: Mpv::new(library, &borrowed, log_level)?,
             exclusive: AtomicBool::new(matches!(output, Output::Device { exclusive: true })),
+            tuner: false,
+            tuned: AtomicBool::new(false),
         })
+    }
+
+    /// From now on [`TUNER`] goes in front of the filter list while the pitch is not 1, and comes out when it is 1
+    /// again: only at a seam ([`Engine::set_filters_at_seam`]), since a filter put in or taken out while a song plays
+    /// can be heard. Between seams the list keeps it or not, as it is. [`Engine::filters`] leaves it out.
+    pub fn keep_tuner(&mut self) {
+        self.tuner = true;
+    }
+
+    /// The tuner is to go in or come out at the next seam: the pitch asks for it and it is not in the list, or the
+    /// other way round.
+    pub fn tuner_due(&self) -> bool {
+        self.tuner && self.tuner_wanted() != self.tuned.load(Ordering::SeqCst)
+    }
+
+    /// The tuner is kept and the pitch is not 1.
+    fn tuner_wanted(&self) -> bool {
+        self.tuner
+            && self
+                .mpv
+                .get("pitch")
+                .and_then(|p| p.parse::<f64>().ok())
+                .is_some_and(|p| (p - 1.0).abs() > 1e-9)
     }
 
     /// Plays `locator` (a path or a URL) now, in place of whatever is playing.
@@ -253,17 +288,50 @@ impl Engine {
     }
 
     /// The audio filter list, through the `af` command (`af set`; `af clr ""` for none). With a chain playing, a list
-    /// that cannot be built is refused and the old one stays; with nothing playing, nothing is checked.
+    /// that cannot be built is refused and the old one stays; with nothing playing, nothing is checked. The tuner stays
+    /// in front of `list` if it is in the list now, and stays out if it is not.
     pub fn set_filters(&self, list: Option<&str>) -> Result<()> {
+        self.write_filters(list, self.tuned.load(Ordering::SeqCst))
+    }
+
+    /// [`Engine::set_filters`] at a seam (a file opens, a seek, the output opened again, or nothing plays): the tuner
+    /// also goes in or comes out, as the pitch asks.
+    pub fn set_filters_at_seam(&self, list: Option<&str>) -> Result<()> {
+        let tuned = self.tuner_wanted();
+        self.write_filters(list, tuned)?;
+        self.tuned.store(tuned, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn write_filters(&self, list: Option<&str>, tuned: bool) -> Result<()> {
+        if tuned {
+            let whole = match list.filter(|l| !l.is_empty()) {
+                Some(list) => format!("{TUNER},{list}"),
+                None => TUNER.to_string(),
+            };
+            return self.mpv.command(&["af", "set", &whole]);
+        }
         match list {
             Some(list) => self.mpv.command(&["af", "set", list]),
             None => self.mpv.command(&["af", "clr", ""]),
         }
     }
 
-    /// The audio filter list as mpv holds it ("" for none).
+    /// The audio filter list as mpv holds it ("" for none), without the tuner's entry: what [`Engine::set_filters`]
+    /// was given.
     pub fn filters(&self) -> String {
-        self.mpv.get("af").unwrap_or_default()
+        let list = self.mpv.get("af").unwrap_or_default();
+        if !self.tuner {
+            return list;
+        }
+        // mpv prints the list in the order written, so the tuner's entry (which holds no comma) comes first.
+        match list.strip_prefix("@tune:") {
+            Some(rest) => rest
+                .split_once(',')
+                .map(|(_, after)| after.to_string())
+                .unwrap_or_default(),
+            None => list,
+        }
     }
 
     /// Sends `command` with `argument` to the filter `target` inside the list entry labelled `label` (`af-command`):
@@ -364,5 +432,12 @@ mod tests {
     #[test]
     fn brew_dirs_empty_off_macos() {
         assert!(brew_dirs().is_empty());
+    }
+
+    #[test]
+    fn the_tuner_entry_is_one_labelled_entry() {
+        // `Engine::filters` finds it by its label and ends it at the first comma.
+        assert!(TUNER.starts_with("@tune:scaletempo2="));
+        assert!(!TUNER.contains(','));
     }
 }

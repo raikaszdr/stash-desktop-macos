@@ -24,7 +24,7 @@ use crate::eq;
 mod eq_run;
 
 use eq_run::EqRun;
-pub use eq_run::{CorrectionShown, EqState};
+pub use eq_run::{CorrectionShown, EqState, FilterShown, LookShown, OutputShown};
 
 /// How many times an add-on that is in trouble (not: does not have the song) is asked for the next track.
 const TRIES: u32 = 3;
@@ -56,7 +56,9 @@ pub fn tuning_available() -> bool {
             if cfg!(debug_assertions) {
                 eprintln!("stash: STASH_TUNING is on: Tuning is available (development build)");
             } else {
-                eprintln!("stash: STASH_TUNING is ignored in a release build: Tuning is not available yet");
+                eprintln!(
+                    "stash: STASH_TUNING is ignored in a release build: Tuning is not available yet"
+                );
             }
         }
         TUNING_AVAILABLE || (asked && cfg!(debug_assertions))
@@ -1075,7 +1077,12 @@ impl Player {
     }
 
     pub fn start_with(library: &Path, output: &Output, settings: Settings) -> Result<Self> {
-        let engine = Arc::new(Engine::start(library, output, "v")?);
+        let mut engine = Engine::start(library, output, "v")?;
+        // While Tuning is available, its own tuner goes in the filter list while the pitch is not 1 (`audio::TUNER`).
+        if tuning_available() {
+            engine.keep_tuner();
+        }
+        let engine = Arc::new(engine);
         engine.mpv().observe("playlist-pos")?;
         // Every file's equalizer goes in as the engine opens it (hooks cannot be taken back: one for the player's life).
         engine.mpv().hook_add("on_preloaded", 0)?;
@@ -1303,6 +1310,16 @@ impl Player {
                         ctx.keep_ahead();
                         ctx.listen(&mut last);
                         ctx.settle();
+                        // A hold to compare the window never let go of ends by itself.
+                        if ctx.eq.lock().unwrap().compare_overdue() {
+                            let (chosen, playing) = (ctx.chosen(), ctx.playing());
+                            let _ = ctx.eq.lock().unwrap().compare(
+                                &ctx.engine,
+                                &chosen,
+                                playing,
+                                false,
+                            );
+                        }
                         {
                             let mut run = ctx.eq.lock().unwrap();
                             if run.busy() {
@@ -1677,7 +1694,9 @@ impl Player {
         }
     }
 
-    /// Moves the track at place `from` to place `to`. The playing track goes on playing wherever it ends up.
+    /// Moves the track at place `from` to place `to`. The playing track goes on playing wherever it ends up. While
+    /// shuffled, the order shuffle off goes back to takes the move too: the track goes right after the one now before
+    /// it (moved to the top, before the one now after it), so turning shuffle off keeps it where it was put.
     pub fn move_item(&self, from: usize, to: usize) -> bool {
         let start = {
             let mut shared = self.ctx.shared.lock().unwrap();
@@ -1687,6 +1706,20 @@ impl Player {
             let current = shared.index().or(shared.starting);
             let item = shared.queue.remove(from);
             shared.queue.insert(to, item);
+            let moved = shared.queue[to].qid;
+            let before = to.checked_sub(1).map(|place| shared.queue[place].qid);
+            let after = shared.queue.get(to + 1).map(|t| t.qid);
+            if let Some(original) = shared.original.as_mut()
+                && let Some(was) = original.iter().position(|qid| *qid == moved)
+            {
+                original.remove(was);
+                let place_of = |qid: u64| original.iter().position(|q| *q == qid);
+                let at = match before {
+                    Some(qid) => place_of(qid).map(|place| place + 1),
+                    None => after.and_then(place_of),
+                };
+                original.insert(at.unwrap_or(was), moved);
+            }
             let now = current.map(|c| {
                 if c == from {
                     to
@@ -2083,6 +2116,9 @@ impl Player {
     /// Tuning: the A that songs are heard at, in Hz (`STANDARD_HZ` as recorded, 432 a little lower), within
     /// `MIN_HZ`..`MAX_HZ` (about two semitones either way) to a tenth. The speed stays where it is. Heard at once.
     /// While Tuning is not available (`tuning_available`) this does nothing: `pitch` is never written and stays 1.0.
+    /// Stash's own tuner (`audio::TUNER`) goes in or comes out at the next seam (the next song, a seek, the output
+    /// opened again), not in the middle of a song: tuned in mid-song, mpv's own tuner shifts the rest of that song;
+    /// back at 440 in mid-song, the rest of that song still passes through Stash's tuner, at a pitch of 1.
     pub fn set_tuning(&self, hz: f64) -> Result<()> {
         if !tuning_available() {
             return Ok(());
@@ -2151,6 +2187,70 @@ impl Player {
         Ok(())
     }
 
+    /// Holds the equalizer of the output in use to compare (`held`), or lets go: held, its filters glide to 0 dB and
+    /// the preamp to the compare level, so the song is heard without it at the same loudness; let go, back to it. A
+    /// change to the equalizer lets go too, and so does a hold of more than a minute. Nothing happens when it is off
+    /// or flat.
+    pub fn compare_eq(&self, held: bool) -> Result<()> {
+        let playing = self.ctx.playing();
+        let chosen = self.ctx.chosen();
+        let mut run = self.ctx.eq.lock().unwrap();
+        self.ctx.output_in_use(&mut run, playing);
+        run.compare(&self.ctx.engine, &chosen, playing, held)
+    }
+
+    /// Saves the bands of the output in use as a look named `name`, which that output's equalizer is now set to.
+    /// Answers its id.
+    pub fn save_look(&self, name: &str) -> Result<String> {
+        let playing = self.ctx.playing();
+        let mut run = self.ctx.eq.lock().unwrap();
+        let output = self.ctx.output_in_use(&mut run, playing);
+        let mut eq = run.book.get(&output.name);
+        let id = run.book.save_look(name, eq.bands)?;
+        eq.look = Some(id.clone());
+        run.book.put(&output.name, &output.description, eq);
+        Ok(id)
+    }
+
+    /// Gives a saved look another name.
+    pub fn rename_look(&self, id: &str, name: &str) -> Result<()> {
+        self.ctx.eq.lock().unwrap().book.rename_look(id, name)
+    }
+
+    /// Deletes a saved look; an output it set keeps its bands, as a curve of its own.
+    pub fn delete_look(&self, id: &str) -> Result<()> {
+        self.ctx.eq.lock().unwrap().book.delete_look(id)
+    }
+
+    /// Turns the equalizer kept for `output` (the engine's name for it) on or off. The output in use is changed as
+    /// `set_eq` changes it; another is only kept so, for when it is in use.
+    pub fn set_eq_on_for(&self, output: &str, on: bool) -> Result<()> {
+        let playing = self.ctx.playing();
+        let in_use = {
+            let mut run = self.ctx.eq.lock().unwrap();
+            self.ctx.output_in_use(&mut run, playing)
+        };
+        if in_use.name == output {
+            let eq = eq::Eq { on, ..self.eq() };
+            return self.set_eq(eq);
+        }
+        let mut run = self.ctx.eq.lock().unwrap();
+        match run.book.outputs.get(output) {
+            Some(kept) => {
+                let description = kept.description.clone();
+                let eq = eq::Eq {
+                    on,
+                    ..kept.eq.clone()
+                };
+                run.book.put(output, &description, eq);
+                Ok(())
+            }
+            None => Err(crate::Error::Refused(
+                "Stash keeps no equalizer for that output".into(),
+            )),
+        }
+    }
+
     /// Tests only: `list` becomes the engine's filter list, as it is, for every file until the equalizer is changed or
     /// fails (the fail-safe's test).
     #[doc(hidden)]
@@ -2160,10 +2260,16 @@ impl Player {
         let _ = self.ctx.engine.set_filters(Some(list));
     }
 
-    /// Tests only: the engine's filter list as it reads it back ("" for none).
+    /// Tests only: the engine's filter list as it reads it back ("" for none), without the tuner's entry.
     #[doc(hidden)]
     pub fn filters(&self) -> String {
         self.ctx.engine.filters()
+    }
+
+    /// Tests only: the engine's whole filter list as mpv holds it, the tuner's entry included ("" for none).
+    #[doc(hidden)]
+    pub fn whole_filters(&self) -> String {
+        self.ctx.engine.mpv().get("af").unwrap_or_default()
     }
 
     /// The queue from `offset` on.

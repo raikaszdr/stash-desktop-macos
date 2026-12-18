@@ -61,6 +61,10 @@ pub enum SortBy {
     Format,
     Added,
     Plays,
+    /// When it was last played on this computer (its latest play in `plays`, as the Plays column counts them).
+    Played,
+    /// When it was liked.
+    Liked,
 }
 
 impl SortBy {
@@ -75,12 +79,15 @@ impl SortBy {
             "format" => Self::Format,
             "added" => Self::Added,
             "plays" => Self::Plays,
+            "played" => Self::Played,
+            "liked" => Self::Liked,
             _ => return None,
         })
     }
 
-    /// The ORDER BY for this column going up; songs with nothing in it come last either way, and ties fall back to
-    /// artist, album, disc and track so an album stays together.
+    /// The ORDER BY for this column going up; songs with nothing in it come last either way (a song never played is
+    /// after every one played, newest first or oldest first), and ties fall back to artist, album, disc and track so an
+    /// album stays together.
     fn order(self, down: bool) -> String {
         let dir = if down { "DESC" } else { "ASC" };
         let then = "a.sort_key, COALESCE(al.title, ''), t.disc_no, t.track_no, t.sort_key, t.id";
@@ -94,9 +101,15 @@ impl SortBy {
             Self::Format => format!("t.codec IS NULL, t.codec {dir}, t.bit_depth {dir}, t.sample_rate {dir}, {then}"),
             Self::Added => format!("t.added_at {dir}, {then}"),
             Self::Plays => format!("plays {dir}, {then}"),
+            Self::Played => format!("last_played IS NULL, last_played {dir}, {then}"),
+            Self::Liked => format!("t.liked_at_ms IS NULL, t.liked_at_ms {dir}, {then}"),
         }
     }
 }
+
+/// A song's plays on this computer, and when the latest of them started: read by the rows and by the orders above.
+const PLAYS: &str = "(SELECT COUNT(*) FROM plays p WHERE p.track_id = t.id) AS plays,
+                     (SELECT MAX(p.played_at_ms) FROM plays p WHERE p.track_id = t.id) AS last_played";
 
 /// What part of the library the table shows.
 #[derive(Debug, Default, Clone)]
@@ -111,6 +124,8 @@ pub struct TableAsk {
     pub decade: Option<i32>,
     /// Only files in this folder or the folders inside it.
     pub folder: Option<String>,
+    /// Only the liked songs.
+    pub liked: bool,
 }
 
 /// A song as a row of the table.
@@ -132,7 +147,12 @@ pub struct TableRow {
     pub bitrate: Option<u32>,
     pub added_at_ms: i64,
     pub plays: u32,
+    /// When its latest play on this computer started; none when it was never played here.
+    pub last_played_ms: Option<i64>,
+    /// The heart: liked in Stash, or liked with its origins unknown.
     pub liked: bool,
+    /// When it was liked.
+    pub liked_at_ms: Option<i64>,
     /// A file that is on this computer now.
     pub here: bool,
     /// The song's picture as an address (the file's own when it has one), as the other lists give it.
@@ -146,6 +166,9 @@ impl Library {
         let mut parts = Vec::new();
         if ask.here {
             parts.push("(t.origin = 'file' AND t.missing_since IS NULL)".to_string());
+        }
+        if ask.liked {
+            parts.push("t.liked_at_ms IS NOT NULL".to_string());
         }
         if let Some(genre) = &ask.genre {
             if genre.is_empty() {
@@ -200,11 +223,13 @@ impl Library {
         let sql = format!(
             "SELECT t.id, t.title, a.name, t.artist_id, al.title, t.album_id, t.genre, COALESCE(t.year, al.year),
                     t.track_no, t.duration_ms, t.codec, t.sample_rate, t.bit_depth, t.bitrate, t.added_at * 1000,
-                    (SELECT COUNT(*) FROM plays p WHERE p.track_id = t.id) AS plays,
-                    t.liked_at_ms IS NOT NULL,
+                    {PLAYS},
+                    {},
                     t.origin = 'file' AND t.missing_since IS NULL,
-                    {}
+                    {},
+                    t.liked_at_ms
              {FROM}{filter} ORDER BY {} LIMIT {} OFFSET {}",
+            crate::library::hearted!(),
             crate::library::art!(),
             by.order(down),
             limit.min(2_000),
@@ -230,9 +255,11 @@ impl Library {
                     bitrate: r.get(13)?,
                     added_at_ms: r.get(14)?,
                     plays: r.get::<_, i64>(15)?.max(0) as u32,
-                    liked: r.get(16)?,
-                    here: r.get(17)?,
-                    art: r.get(18)?,
+                    last_played_ms: r.get(16)?,
+                    liked: r.get(17)?,
+                    here: r.get(18)?,
+                    art: r.get(19)?,
+                    liked_at_ms: r.get(20)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -244,7 +271,7 @@ impl Library {
         let mut binds = Vec::new();
         let filter = Self::table_where(ask, &mut binds);
         let sql = format!(
-            "SELECT t.id, (SELECT COUNT(*) FROM plays p WHERE p.track_id = t.id) AS plays {FROM}{filter} ORDER BY {} LIMIT {} OFFSET {}",
+            "SELECT t.id, {PLAYS} {FROM}{filter} ORDER BY {} LIMIT {} OFFSET {}",
             by.order(down),
             limit.min(5_000),
             offset

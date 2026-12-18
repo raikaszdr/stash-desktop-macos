@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::identity::clean_text;
 use crate::import::Song;
 use crate::library::{Library, here};
+use crate::liked_on::{Origins, counts_as};
 use crate::{Error, Result};
 
 /// Where a query's own columns start, after a track's.
@@ -997,16 +998,22 @@ impl Library {
         Ok(counts)
     }
 
+    /// What is kept under `key`. A login ([`crate::logins::SETTINGS`]) is opened on the way; one that can't be opened here
+    /// reads as none.
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
+        let kept: Option<String> = self
             .conn
             .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
                 r.get(0)
             })
-            .optional()?)
+            .optional()?;
+        Ok(if crate::logins::SETTINGS.contains(&key) { kept.and_then(|v| crate::logins::open(&v)) } else { kept })
     }
 
+    /// Keeps `value` under `key`, sealed when it is a login ([`crate::logins::SETTINGS`]).
     pub fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        let sealed = if crate::logins::SETTINGS.contains(&key) { Some(crate::logins::seal(value)?) } else { None };
+        let value = sealed.as_deref().unwrap_or(value);
         self.conn.execute(
             "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
@@ -1035,19 +1042,66 @@ impl Library {
         Ok(())
     }
 
-    /// Likes the song `id`, or takes the like back. False when there is no such song.
+    /// The heart (sync-v1 §7.1 rule 8: the Stash like alone): `liked` adds Stash to where the song `id` was liked (a song
+    /// not liked becomes liked, made in Stash; a like of unknown origins stays unknown, as it counts as made in Stash
+    /// already); taking it back takes Stash away (from an unknown one too), and the like goes once nothing is left (a like
+    /// made in no place this computer knows, `[]`, too). A like made on a service stays, under it. False when there is no
+    /// such song.
     pub fn set_liked(&mut self, id: i64, liked: bool, now_ms: i64) -> Result<bool> {
         let changed = if liked {
-            // A song that is liked keeps the time it was first liked.
+            // A song that is liked keeps the time it was first liked. (`NULL | 1` is NULL: unknown stays unknown.)
             self.conn.execute(
-                "UPDATE tracks SET liked_at_ms = COALESCE(liked_at_ms, ?2) WHERE id = ?1",
+                "UPDATE tracks SET liked_on = CASE WHEN liked_at_ms IS NULL THEN 1 ELSE liked_on | 1 END,
+                                   liked_at_ms = COALESCE(liked_at_ms, ?2)
+                 WHERE id = ?1",
                 params![id, now_ms],
             )?
         } else {
-            self.conn
-                .execute("UPDATE tracks SET liked_at_ms = NULL WHERE id = ?1", [id])?
+            self.conn.execute(
+                "UPDATE tracks SET liked_at_ms = CASE WHEN liked_on IS NULL OR (liked_on & ~1) = 0 THEN NULL ELSE liked_at_ms END,
+                                   liked_on = CASE WHEN liked_on IS NULL OR (liked_on & ~1) = 0 THEN NULL ELSE liked_on & ~1 END
+                 WHERE id = ?1",
+                [id],
+            )?
         };
         Ok(changed > 0)
+    }
+
+    /// Whether the song `id` is liked, and where (`None` unknown): None when it is not liked, or there is no such song.
+    pub fn like_of(&self, id: i64) -> Result<Option<Option<Origins>>> {
+        let held: Option<(Option<i64>, Option<i64>)> = self
+            .conn
+            .query_row("SELECT liked_at_ms, liked_on FROM tracks WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(held.and_then(|(at, on)| at.map(|_| on.map(Origins::from_bits))))
+    }
+
+    /// A like that came from somewhere else (a song a phone sent marked liked): the song `id`, not liked here, is liked
+    /// now with `liked_on` (unknown when it is not known); one liked here already keeps its time and gains the origins
+    /// named, its own unknown ones counting as made in Stash then (as an import adds them). False when there is no such
+    /// song.
+    pub fn like_from(&mut self, id: i64, liked_on: Option<Origins>, now_ms: i64) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let held: Option<(Option<i64>, Option<i64>)> = tx
+            .query_row("SELECT liked_at_ms, liked_on FROM tracks WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((liked_at, held)) = held else {
+            return Ok(false);
+        };
+        if liked_at.is_none() {
+            tx.execute(
+                "UPDATE tracks SET liked_at_ms = ?2, liked_on = ?3 WHERE id = ?1",
+                params![id, now_ms, liked_on.map(Origins::bits)],
+            )?;
+        } else if let Some(o) = liked_on {
+            let held = held.map(Origins::from_bits);
+            let now = counts_as(held).with(o);
+            if Some(now) != held {
+                tx.execute("UPDATE tracks SET liked_on = ?2 WHERE id = ?1", params![id, now.bits()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// The playlist that follows the list `list` of a source's ("youtube:VL…"), made the first time (named `name`, last
@@ -1916,14 +1970,19 @@ impl Library {
         let mut likes = Vec::new();
         {
             let sql = format!(
-                "SELECT {SONG}, t.liked_at_ms FROM tracks t {JOINS}
+                "SELECT {SONG}, t.liked_at_ms, t.liked_on FROM tracks t {JOINS}
                  WHERE t.liked_at_ms IS NOT NULL ORDER BY t.liked_at_ms DESC, t.id LIMIT {MAX_LIKES}"
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 if let Some(item) = song(row)? {
-                    likes.push(json!({ "item": item, "likedAt": row.get::<_, i64>(9)? }));
+                    let mut like = json!({ "item": item, "likedAt": row.get::<_, i64>(9)? });
+                    // Where it was made, when that is known (as the phone's file says it): read back by an import.
+                    if let Some(o) = row.get::<_, Option<i64>>(10)?.map(Origins::from_bits) {
+                        like["liked_on"] = o.json();
+                    }
+                    likes.push(like);
                 }
             }
         }

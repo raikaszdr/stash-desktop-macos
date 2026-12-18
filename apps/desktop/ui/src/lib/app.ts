@@ -6,10 +6,12 @@
  * Nothing here plays audio or stores anything.
  */
 import { loadMixes } from './desktop/mixes.svelte';
+import { hearted } from './desktop/liked-origins';
 import { get, writable, type Readable } from 'svelte/store';
 import * as core from './core';
 import { Refused, said } from './core';
 import { sessionActive } from './sessions/active';
+import { mergePatch } from './ui/eq/curve';
 import {
 	INITIAL_PLAYER_STATE,
 	type Album,
@@ -88,6 +90,7 @@ export function itemOfRow(r: core.TrackRow): LibraryItem {
 	if (r.here === false) item.here = false;
 	if (r.origin === 'file') item.saved = true;
 	if (r.blocked) item.blocked = r.blocked;
+	if (r.liked_on) item.likedOn = r.liked_on;
 	fromRow.set(r, item);
 	remember(r.id, item, r.bit_depth ?? null);
 	return item;
@@ -244,6 +247,10 @@ function entryOf(item: LibraryItem): core.PlayEntry | null {
 	const art = core.rawArt(item.artwork?.[0]?.url);
 	return { addon: a.addon, track: art ? { ...a.track, art } : a.track };
 }
+
+/** Whether the player can be handed the song as History hands it (`player.playItems`): a row of the library, or an add-on's track.
+ * Another device's play kept only by its description is neither: History's tap passes over it, and Home leaves it out. */
+export const playable = (item: LibraryItem): boolean => entryOf(item) !== null;
 
 /** A song neither the library's nor an add-on's (a session's song, a listener's request): told to the core by what it is. */
 function describedOf(item: LibraryItem): core.DescribedSong {
@@ -498,6 +505,10 @@ function command(call: () => Promise<core.CorePlayer>, own = false): Promise<voi
 	return own ? run : chain;
 }
 
+/** The equalizer change waiting for the one on its way (joined, `mergePatch`), and whether one is on its way. */
+let eqNext: core.EqPatch | null = null;
+let eqSending = false;
+
 /** The most songs one call to the core takes (`MAX_SONGS`). */
 const PLAY_CHUNK = 100;
 
@@ -606,7 +617,29 @@ const player: PlayerAPI = {
 	setSpeed: (speed) => void ((speed !== 1 && refusedWhileListening('speed')) || command(() => core.setSpeed(speed))),
 	setTuning: (hz) => void command(() => core.setTuning(hz)),
 	refresh: () => void poll(),
-	setEq: (patch) => void command(() => core.setEq(patch)),
+	setEq(patch) {
+		eqNext = mergePatch(eqNext, patch);
+		if (eqSending) return;
+		eqSending = true;
+		void (async () => {
+			while (eqNext) {
+				const next = eqNext;
+				eqNext = null;
+				await command(() => core.setEq(next));
+			}
+			eqSending = false;
+		})();
+	},
+	compareEq: (held) => void command(() => core.compareEq(held)),
+	saveEqLook: (name) => command(() => core.saveEqLook(name), true),
+	renameEqLook: (id, name) => command(() => core.renameEqLook(id, name), true),
+	deleteEqLook: (id) => void command(() => core.deleteEqLook(id)),
+	setOutputEq: (name, on) => void command(() => core.setOutputEq(name, on)),
+	async exportEq() {
+		// The dialog is asked for outside the commands' order, as a file to read is.
+		const { path } = await core.exportEq();
+		return path;
+	},
 	async eqFromFile() {
 		// The dialog is asked for outside the commands' order: while it is open, play and pause still go through.
 		const { path } = await core.pickEqFile();
@@ -781,6 +814,12 @@ function relisted(): void {
 }
 
 const HISTORY_MAX = 500;
+
+/** A like as the core says it now: where it was made (`null` unknown). */
+function withOrigins(item: LibraryItem, on: string[] | null | undefined): LibraryItem {
+	const { likedOn: _, ...rest } = item;
+	return on ? { ...rest, likedOn: on } : rest;
+}
 
 async function loadLikes(): Promise<void> {
 	likes.set((await allPages((o, l) => core.likedAt(o, l))).map(itemOfRow));
@@ -984,8 +1023,9 @@ const library: LibraryAPI = {
 			change(async () => {
 				const id = await rowOf(item);
 				const c = await core.likeTrack(id, true);
-				const mine: LibraryItem = { ...item, refs: { ...item.refs, [LIB_REF]: String(id) } };
-				likes.update((l) => [mine, ...l.filter((x) => libIdOf(x) !== id)]);
+				// The heart adds the Stash like; a like already here (made on a service) keeps its place in the list.
+				const mine: LibraryItem = withOrigins({ ...item, refs: { ...item.refs, [LIB_REF]: String(id) } }, c.liked_on);
+				likes.update((l) => (l.some((x) => libIdOf(x) === id) ? l.map((x) => (libIdOf(x) === id ? withOrigins(x, c.liked_on) : x)) : [mine, ...l]));
 				await took(c);
 				// The list here and the core's count disagree (liked from somewhere else meanwhile): the list is read again.
 				if (get(likes).length !== c.counts.liked) await loadLikes();
@@ -994,10 +1034,12 @@ const library: LibraryAPI = {
 	unlike: (item) =>
 		quiet(
 			change(async () => {
-				const id = libIdOf(item) ?? libIdOf(get(likes).find((x) => sameSong(x, item)) ?? { refs: {} });
+				const l = get(likes);
+				const id = libIdOf(item) ?? libIdOf(l.find((x) => hearted(x) && sameSong(x, item)) ?? l.find((x) => sameSong(x, item)) ?? { refs: {} });
 				if (id === null) return;
 				const c = await core.likeTrack(id, false);
-				likes.update((l) => l.filter((x) => libIdOf(x) !== id));
+				// The heart takes back the Stash like alone: a song liked on a service too stays in the list, under it.
+				likes.update((l) => (c.liked_any ? l.map((x) => (libIdOf(x) === id ? withOrigins(x, c.liked_on) : x)) : l.filter((x) => libIdOf(x) !== id)));
 				await took(c);
 				if (get(likes).length !== c.counts.liked) await loadLikes();
 			})

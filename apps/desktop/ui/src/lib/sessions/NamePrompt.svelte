@@ -2,6 +2,7 @@
 <script lang="ts">
 	import { MAX_ROOM_NAME } from './session.svelte';
 	import { tuneIn } from './tune-in.svelte';
+	import './sessions.css';
 </script>
 
 {#if tuneIn.naming}

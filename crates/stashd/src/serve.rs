@@ -1506,7 +1506,11 @@ impl Core {
                 let _ = playing.set_tuning(hz);
             }
             // Each output's equalizer, before the output is chosen again (which puts that output's in place).
-            crate::equalizer::bring_back(playing, kept(crate::equalizer::SETTING));
+            crate::equalizer::bring_back(
+                playing,
+                kept(crate::equalizer::SETTING),
+                kept(crate::equalizer::SETTING_V1),
+            );
             // The output chosen last time, when it is connected; else the system's own choice, and the choice
             // holds for when it is back.
             if let Some(chosen) = kept("device").and_then(|text| chosen_device(&text))
@@ -3296,10 +3300,18 @@ fn lists_route(state: &State, request: &mut Request, path: &str) -> Result<Optio
         ("/api/tracks/like", _) => {
             let id = body.get("id").and_then(Value::as_i64).unwrap_or(0);
             let liked = body.get("liked").and_then(Value::as_bool).unwrap_or(true);
+            // The heart: the Stash like alone (sync-v1 §7.1 rule 8). The answer says the like as it now is: `liked` the
+            // heart, `liked_any` whether the song is still liked (made on a service too), `liked_on` where (null unknown).
             if !library.set_liked(id, liked, now)? {
                 return Ok(Some(refuse(404, "no such song")));
             }
-            answer = json!({ "id": id, "liked": liked });
+            let like = library.like_of(id)?;
+            answer = json!({
+                "id": id,
+                "liked": like.is_some_and(stash_core::liked_on::hearted),
+                "liked_any": like.is_some(),
+                "liked_on": like.flatten().map(|o| o.names()),
+            });
         }
         // A track an add-on found becomes the library's own: the row it has for that song, or a new one.
         ("/api/tracks/keep", _) => {
@@ -3776,14 +3788,21 @@ fn route(state: &State, request: &mut Request) -> Result<(Reply, bool)> {
             reply_json(200, json!({ "rows": crate::mirror::named_plays(&state.link, plays) }))
         }
         // `here=1`: only the artists and albums with a file on this computer (Stash run for local files only).
-        (Method::Get, "/api/artists") if param("here").as_deref() == Some("1") => reply_json(
-            200,
-            json!({ "rows": library().artists_here_at(number("offset", 0), limit(200))? }),
-        ),
-        (Method::Get, "/api/artists") => reply_json(
-            200,
-            json!({ "rows": library().artists_at(number("offset", 0), limit(200))? }),
-        ),
+        // `sort=`: the artists' order (`ArtistSort`: name, the default, songs, plays, played or added).
+        (Method::Get, "/api/artists") => {
+            let sort = match param("sort") {
+                None => stash_core::library::ArtistSort::Name,
+                Some(s) => match stash_core::library::ArtistSort::parse(&s) {
+                    Some(sort) => sort,
+                    None => return Ok((refuse(400, "sort is name, songs, plays, played or added"), false)),
+                },
+            };
+            let here = param("here").as_deref() == Some("1");
+            reply_json(
+                200,
+                json!({ "rows": library().artists_sorted_at(number("offset", 0), limit(200), sort, here)? }),
+            )
+        }
         (Method::Get, "/api/albums") if param("here").as_deref() == Some("1") => reply_json(
             200,
             json!({ "rows": library().albums_here_at(number("offset", 0), limit(120))? }),
