@@ -111,7 +111,7 @@ impl Library {
             "INSERT INTO scrobble_targets(kind, url, token, user, added_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(kind, url) DO UPDATE SET token = excluded.token, user = excluded.user, enabled = 1,
                  refused = 0, trouble = NULL, trouble_at_ms = NULL",
-            params![kind, url, token, user, now_ms],
+            params![kind, url, crate::logins::seal(token)?, user, now_ms],
         )?;
         Ok(self.conn.query_row(
             "SELECT id FROM scrobble_targets WHERE kind = ?1 AND url = ?2",
@@ -137,16 +137,17 @@ impl Library {
         )? > 0)
     }
 
-    /// How to reach a service: its kind, its address and the listener's token.
+    /// How to reach a service: its kind, its address and the listener's token (empty when it can't be opened here).
     pub fn scrobble_token(&self, id: i64) -> Result<Option<(String, String, String)>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT kind, url, token FROM scrobble_targets WHERE id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)),
             )
-            .optional()?)
+            .optional()?
+            .map(|(kind, url, token)| (kind, url, crate::logins::open(&token).unwrap_or_default())))
     }
 
     /// What the library knows of song `id` that a service can use.
@@ -266,10 +267,12 @@ impl Library {
                 "UPDATE scrobble_targets SET trouble = ?2, trouble_at_ms = ?3 WHERE id = ?1",
                 params![target, message, now_ms],
             )?,
-            Some(token) => self.conn.execute(
-                "UPDATE scrobble_targets SET trouble = ?2, trouble_at_ms = ?3, refused = 1 WHERE id = ?1 AND token = ?4",
-                params![target, message, now_ms, token],
+            // Compared as what it is: the same token is sealed differently each time.
+            Some(token) if self.scrobble_token(target)?.is_some_and(|(_, _, kept)| kept == token) => self.conn.execute(
+                "UPDATE scrobble_targets SET trouble = ?2, trouble_at_ms = ?3, refused = 1 WHERE id = ?1",
+                params![target, message, now_ms],
             )?,
+            Some(_) => 0,
         };
         Ok(())
     }
